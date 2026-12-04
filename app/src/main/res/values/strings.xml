@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">WhatsBot</string>
+    <string name="notification_listener_service_name">WhatsBot Notification Listener</string>
+</resources>

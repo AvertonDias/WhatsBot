@@ -1,0 +1,824 @@
+package com.example.domain.engine
+
+import com.example.automation.ReplyScheduler
+import com.example.data.repository.ContactRepository
+import com.example.data.repository.MessageRepository
+import com.example.data.repository.RuleRepository
+import com.example.data.repository.SettingsRepository
+import com.example.domain.audio.AudioTranscriptionService
+import com.example.domain.flow.CodeFlowManager
+import com.example.domain.menu.MenuSessionManager
+import com.example.domain.model.AutomationRule
+import com.example.domain.model.IncomingMessage
+import com.example.domain.model.MatchResult
+import com.example.domain.model.MenuDefinition
+import com.example.domain.model.Reply
+import com.example.domain.model.SendResult
+import com.example.utils.VariableResolver
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.random.Random
+
+data class SimulationResult(
+    val matchResult: MatchResult,
+    val generatedReply: Reply?,
+    val wouldSend: Boolean,
+    val note: String,
+    val isAudioTranscribed: Boolean = false,
+    val transcribedText: String? = null
+)
+
+class MessageEngine(
+    private val ruleRepository: RuleRepository,
+    private val messageRepository: MessageRepository,
+    private val contactRepository: ContactRepository,
+    private val settingsRepository: SettingsRepository,
+    private val antiLoopEngine: AntiLoopEngine,
+    private val ruleEngine: RuleEngine,
+    private val responseEngine: ResponseEngine,
+    private val replyScheduler: ReplyScheduler,
+    private val audioTranscriptionService: AudioTranscriptionService? = null,
+    val menuSessionManager: MenuSessionManager = MenuSessionManager(),
+    val codeFlowManager: CodeFlowManager = CodeFlowManager(),
+    private val context: android.content.Context? = null
+) {
+
+    private val inactivityScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    private val inactivityJobs = ConcurrentHashMap<String, Job>()
+    private val lastIncomingMessages = ConcurrentHashMap<String, IncomingMessage>()
+
+    fun cancelInactivityTimer(contactIdentifier: String) {
+        inactivityJobs.remove(contactIdentifier)?.cancel()
+    }
+
+    fun scheduleInactivityTimer(contactIdentifier: String, message: IncomingMessage) {
+        cancelInactivityTimer(contactIdentifier)
+        lastIncomingMessages[contactIdentifier] = message
+
+        val job = inactivityScope.launch {
+            val inactivityConfig = settingsRepository.getInactivitySettingsSync()
+            if (!inactivityConfig.enabled) return@launch
+
+            // 1ª etapa: Aguarda o tempo configurado (ex: X minutos) com precisão absoluta de relógio real
+            val checkDelayMs = inactivityConfig.checkTimeMinutes.toLong() * 60_000L
+            val targetElapsed = android.os.SystemClock.elapsedRealtime() + checkDelayMs
+
+            val powerManager = context?.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
+            val wakeLock = powerManager?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "WhatsBot:InactivityTimer")
+
+            try {
+                wakeLock?.acquire(checkDelayMs + 15_000L)
+                while (isActive) {
+                    val remaining = targetElapsed - android.os.SystemClock.elapsedRealtime()
+                    if (remaining <= 0) break
+                    delay(minOf(remaining, 1000L))
+                }
+            } finally {
+                try {
+                    if (wakeLock?.isHeld == true) wakeLock.release()
+                } catch (_: Exception) {}
+            }
+
+            if (!isActive) return@launch
+
+            // Re-verifica se o recurso continua ativado
+            val currentConfig = settingsRepository.getInactivitySettingsSync()
+            if (!currentConfig.enabled) return@launch
+
+            val isCodeFlowActive = codeFlowManager.getSession(contactIdentifier) != null
+            val isMenuActive = menuSessionManager.getActiveSession(contactIdentifier) != null
+
+            if (isCodeFlowActive || isMenuActive) {
+                val lastMsg = lastIncomingMessages[contactIdentifier] ?: message
+                val reminderReply = Reply(
+                    text = currentConfig.checkMessage,
+                    delayMs = 0L
+                )
+                messageRepository.logAction(
+                    action = "INACTIVITY_REMINDER",
+                    status = "ENVIADA",
+                    messageId = lastMsg.id,
+                    details = "Lembrete de inatividade (${currentConfig.checkTimeMinutes} min) enviado para $contactIdentifier."
+                )
+                sendDirectReply(lastMsg, reminderReply, contactIdentifier, null, isFromInactivity = true)
+            } else {
+                inactivityJobs.remove(contactIdentifier)
+                return@launch
+            }
+
+            // 2ª etapa: Aguarda o tempo configurado (ex: Y minutos adicionais) para encerrar o atendimento
+            val closeDelayMs = currentConfig.closeTimeMinutes.toLong() * 60_000L
+            val targetCloseElapsed = android.os.SystemClock.elapsedRealtime() + closeDelayMs
+
+            try {
+                wakeLock?.acquire(closeDelayMs + 15_000L)
+                while (isActive) {
+                    val remaining = targetCloseElapsed - android.os.SystemClock.elapsedRealtime()
+                    if (remaining <= 0) break
+                    delay(minOf(remaining, 1000L))
+                }
+            } finally {
+                try {
+                    if (wakeLock?.isHeld == true) wakeLock.release()
+                } catch (_: Exception) {}
+            }
+
+            if (!isActive) return@launch
+
+            val finalConfig = settingsRepository.getInactivitySettingsSync()
+            if (!finalConfig.enabled) {
+                inactivityJobs.remove(contactIdentifier)
+                return@launch
+            }
+
+            val isStillCodeFlow = codeFlowManager.getSession(contactIdentifier) != null
+            val isStillMenu = menuSessionManager.getActiveSession(contactIdentifier) != null
+
+            if (isStillCodeFlow || isStillMenu) {
+                codeFlowManager.clearSession(contactIdentifier)
+                menuSessionManager.clearSession(contactIdentifier)
+
+                val lastMsg = lastIncomingMessages[contactIdentifier] ?: message
+                val cancelReply = Reply(
+                    text = finalConfig.closeMessage,
+                    delayMs = 0L
+                )
+                messageRepository.logAction(
+                    action = "INACTIVITY_TIMEOUT",
+                    status = "CANCELADO",
+                    messageId = lastMsg.id,
+                    details = "Atendimento cancelado por inatividade (${finalConfig.totalCloseMinutes} min totais) para $contactIdentifier."
+                )
+                sendDirectReply(lastMsg, cancelReply, contactIdentifier, null, isFromInactivity = true)
+            }
+            inactivityJobs.remove(contactIdentifier)
+            lastIncomingMessages.remove(contactIdentifier)
+        }
+        inactivityJobs[contactIdentifier] = job
+    }
+
+    private fun updateInactivityMonitoring(contactIdentifier: String, message: IncomingMessage) {
+        val isCodeFlowActive = codeFlowManager.getSession(contactIdentifier) != null
+        val isMenuActive = menuSessionManager.getActiveSession(contactIdentifier) != null
+
+        if (isCodeFlowActive || isMenuActive) {
+            scheduleInactivityTimer(contactIdentifier, message)
+        } else {
+            cancelInactivityTimer(contactIdentifier)
+        }
+    }
+
+    suspend fun processMessage(rawMessage: IncomingMessage) {
+        try {
+            // 1. Check if automation is globally enabled
+            val isEnabled = settingsRepository.isAutomationEnabled.first()
+            if (!isEnabled) {
+                messageRepository.logAction(
+                    action = "MESSAGE_RECEIVED",
+                    status = "IGNORADA",
+                    messageId = rawMessage.id,
+                    details = "Automação desativada nas configurações."
+                )
+                return
+            }
+
+            // 1.1 Audio / Voice note transcription preprocessing
+            var message = rawMessage
+            val isAudioEnabled = settingsRepository.isAudioTranscriptionEnabled.first()
+            if (isAudioEnabled && audioTranscriptionService != null &&
+                (rawMessage.isVoiceNote || audioTranscriptionService.isVoiceNoteNotification(rawMessage.text))) {
+                val transcription = audioTranscriptionService.processVoiceNoteNotification(
+                    rawNotificationText = rawMessage.text,
+                    senderName = rawMessage.senderName
+                )
+                if (transcription.isVoiceNote && !transcription.transcribedText.isNullOrBlank()) {
+                    message = rawMessage.copy(
+                        text = transcription.transcribedText,
+                        isVoiceNote = true,
+                        transcribedFromAudio = true,
+                        originalAudioLabel = transcription.originalIndicator ?: rawMessage.text
+                    )
+                    messageRepository.logAction(
+                        action = "AUDIO_TRANSCRIBED",
+                        status = "SUCESSO",
+                        messageId = rawMessage.id,
+                        details = "Áudio processado via IA: \"${transcription.transcribedText}\" (Original: \"${rawMessage.text}\")"
+                    )
+                }
+            }
+
+            // 2. Anti-loop: Check if the text matches recent bot reply (echo detection)
+            if (antiLoopEngine.isEchoFromBot(message.text)) {
+                messageRepository.logAction(
+                    action = "DUPLICATE_IGNORED",
+                    status = "IGNORADA",
+                    messageId = message.id,
+                    details = "Eco detectado: a mensagem é idêntica à resposta recente enviada pelo bot."
+                )
+                return
+            }
+
+            // 3. Anti-loop: Deduplication window check (drops duplicate notifications from Android / WhatsApp)
+            val deduplicationSeconds = settingsRepository.deduplicationSeconds.first()
+            if (antiLoopEngine.isDuplicateMessage(message, deduplicationSeconds)) {
+                messageRepository.logAction(
+                    action = "DUPLICATE_IGNORED",
+                    status = "IGNORADA",
+                    messageId = message.id,
+                    details = "Mensagem repetida dentro da janela de ${deduplicationSeconds}s."
+                )
+                return
+            }
+
+            // 4. Persist incoming message (ONLY ONCE for non-duplicate messages)
+            val shouldLogMessages = settingsRepository.isLogMessagesEnabled.first()
+            if (shouldLogMessages) {
+                messageRepository.saveIncomingMessage(message)
+            }
+
+            val audioBadge = if (message.transcribedFromAudio) " [🎙️ Áudio Transcrito]" else ""
+            messageRepository.logAction(
+                action = "MESSAGE_RECEIVED",
+                status = "RECEBIDA",
+                messageId = message.id,
+                details = "De: ${message.senderName ?: "Desconhecido"} | Texto: \"${message.text}\"$audioBadge"
+            )
+
+            // 5. Upsert contact
+            contactRepository.upsertContactFromMessage(message)
+
+            // 6. Contact filter mode check
+            val contactIdentifier = message.senderName ?: message.conversationId ?: "unknown"
+            lastIncomingMessages[contactIdentifier] = message
+
+            val contact = contactRepository.getContactByName(contactIdentifier)
+            if (contact != null && !contact.enabled) {
+                messageRepository.logAction(
+                    action = "CONTACT_BLOCKED",
+                    status = "IGNORADA",
+                    messageId = message.id,
+                    details = "Contato desativado para respostas automáticas."
+                )
+                return
+            }
+
+            // 7. Rate limit: Max replies per contact
+            val maxReplies = settingsRepository.maxRepliesPerHour.first()
+            val windowMinutes = settingsRepository.limitWindowMinutes.first()
+            if (!antiLoopEngine.canReplyToContact(contactIdentifier, maxReplies, windowMinutes)) {
+                messageRepository.logAction(
+                    action = "LIMIT_REACHED",
+                    status = "IGNORADA",
+                    messageId = message.id,
+                    details = "Limite atingido: máximo de $maxReplies respostas em $windowMinutes minutos para este contato."
+                )
+                return
+            }
+
+            // 7.5 Check for Active Menu Session or Code Flow for this contact
+            val spreadsheetUrl = settingsRepository.spreadsheetUrl.first().ifBlank {
+                com.example.domain.spreadsheet.SpreadsheetLookupService.DEFAULT_CONGREGATION_CSV
+            }
+
+            val activeCodeFlowSession = codeFlowManager.getSession(contactIdentifier)
+            if (activeCodeFlowSession != null) {
+                cancelInactivityTimer(contactIdentifier)
+                val matchedFlowRule = ruleRepository.getEnabledRulesSync().firstOrNull { r ->
+                    r.responseType.equals("FLOW", ignoreCase = true) || r.name.contains("Entrar NW", ignoreCase = true) || r.name.contains("Fluxo de Código", ignoreCase = true)
+                }
+                val effectiveUrl = matchedFlowRule?.spreadsheetUrl?.ifBlank { spreadsheetUrl } ?: spreadsheetUrl
+                val customTpl = matchedFlowRule?.responseText ?: ""
+                val codeFlowReply = codeFlowManager.handleMessage(
+                    message = message,
+                    contactIdentifier = contactIdentifier,
+                    spreadsheetUrl = effectiveUrl,
+                    customTemplate = customTpl
+                )
+                if (codeFlowReply != null) {
+                    val randomizedDelay = Random.nextLong(2000L, 5001L)
+                    val finalReply = codeFlowReply.copy(delayMs = randomizedDelay)
+
+                    messageRepository.logAction(
+                        action = "CODE_FLOW_PROCESSED",
+                        status = "SUCESSO",
+                        messageId = message.id,
+                        ruleId = matchedFlowRule?.id ?: 9999L,
+                        details = "Mensagem processada pelo fluxo de consulta de código."
+                    )
+                    sendDirectReply(message, finalReply, contactIdentifier, matchedFlowRule?.id ?: 9999L)
+                    return
+                }
+            }
+
+            val activeMenu = menuSessionManager.getActiveSession(contactIdentifier)
+            if (activeMenu != null) {
+                cancelInactivityTimer(contactIdentifier)
+                val input = message.text.trim()
+                val lowerInput = input.lowercase()
+
+                // Check for cancellation / exit
+                val directMatched = activeMenu.currentMenu.findMatchingOption(input)
+                val isCancelTriggered = (directMatched != null && directMatched.isCancelOption()) ||
+                        lowerInput in listOf("sair", "cancelar", "finalizar", "fim", "cancela")
+
+                if (isCancelTriggered) {
+                    menuSessionManager.clearSession(contactIdentifier)
+                    val cancelMsg = directMatched?.responseText?.ifBlank { null }
+                        ?: "Atendimento finalizado. Se precisar de mais alguma informação, basta enviar uma mensagem! 👋"
+                    val exitReply = Reply(
+                        text = cancelMsg,
+                        delayMs = 1500L
+                    )
+                    messageRepository.logAction(
+                        action = "MENU_SESSION_CLOSED",
+                        status = "ENCERRADO",
+                        messageId = message.id,
+                        ruleId = activeMenu.ruleId,
+                        details = "Sessão do menu encerrada pelo usuário ($input)."
+                    )
+                    sendDirectReply(message, exitReply, contactIdentifier, activeMenu.ruleId)
+                    return
+                }
+
+                // Check for going back to previous menu
+                val isBackTriggered = (directMatched != null && directMatched.isBackOption()) ||
+                        lowerInput in listOf("voltar", "0", "zero", "retornar", "anterior", "menu anterior")
+
+                if (isBackTriggered) {
+                    val prevMenu = menuSessionManager.popSubMenu(contactIdentifier)
+                    if (prevMenu != null) {
+                        val replyText = prevMenu.formatForWhatsApp()
+                        val resolvedText = VariableResolver.resolve(
+                            template = replyText,
+                            message = message,
+                            nowTimestamp = System.currentTimeMillis()
+                        )
+                        val reply = Reply(text = resolvedText, delayMs = 1200L)
+                        sendDirectReply(message, reply, contactIdentifier, activeMenu.ruleId)
+                        return
+                    } else {
+                        val reply = Reply(
+                            text = "Você já está no menu principal.\n\nDigite o número da opção desejada ou envie *cancelar* para encerrar.",
+                            delayMs = 1000L
+                        )
+                        sendDirectReply(message, reply, contactIdentifier, activeMenu.ruleId)
+                        return
+                    }
+                }
+
+                // Check if user selected one of the menu options (e.g. "1", "2", "3")
+                val matchedOption = directMatched
+                if (matchedOption != null) {
+                    if (matchedOption.subMenu != null && matchedOption.subMenu.options.isNotEmpty()) {
+                        menuSessionManager.pushSubMenu(contactIdentifier, matchedOption.subMenu)
+                        val subMenuText = matchedOption.subMenu.formatForWhatsApp() + "\n\n0 - Retornar ao menu anterior\n(Ou envie *cancelar* para sair)"
+                        val resolvedOptionText = VariableResolver.resolve(
+                            template = subMenuText,
+                            message = message,
+                            nowTimestamp = System.currentTimeMillis()
+                        )
+                        val reply = Reply(text = resolvedOptionText, delayMs = 1500L)
+                        messageRepository.logAction(
+                            action = "MENU_SUBMENU_OPENED",
+                            status = "SUCESSO",
+                            messageId = message.id,
+                            ruleId = activeMenu.ruleId,
+                            details = "Submenu da opção ${matchedOption.number} (${matchedOption.title}) aberto."
+                        )
+                        sendDirectReply(message, reply, contactIdentifier, activeMenu.ruleId)
+                        return
+                    } else {
+                        val responseContent = matchedOption.responseText.ifBlank {
+                            matchedOption.description.ifBlank { matchedOption.title }
+                        }
+                        val resolvedOptionText = VariableResolver.resolve(
+                            template = responseContent,
+                            message = message,
+                            nowTimestamp = System.currentTimeMillis()
+                        )
+                        val reply = Reply(
+                            text = resolvedOptionText,
+                            delayMs = 1500L,
+                            followUpText = CodeFlowManager.FOLLOW_UP_HELP_MESSAGE
+                        )
+                        // Ao entregar a resposta final de uma opção do menu, encerra a sessão e cancela a inatividade
+                        menuSessionManager.clearSession(contactIdentifier)
+                        cancelInactivityTimer(contactIdentifier)
+
+                        messageRepository.logAction(
+                            action = "MENU_OPTION_SELECTED",
+                            status = "SUCESSO",
+                            messageId = message.id,
+                            ruleId = activeMenu.ruleId,
+                            details = "Opção ${matchedOption.number} selecionada: \"${matchedOption.title}\""
+                        )
+                        sendDirectReply(message, reply, contactIdentifier, activeMenu.ruleId)
+                        return
+                    }
+                }
+
+                // If input looks like an option choice (numeric or short) but was invalid:
+                if (input.all { it.isDigit() || it.isWhitespace() } || input.length <= 5) {
+                    val invalidMsg = "${activeMenu.currentMenu.invalidOptionMessage}\n\n${activeMenu.currentMenu.formatForWhatsApp()}"
+                    val reply = Reply(
+                        text = invalidMsg,
+                        delayMs = 1500L
+                    )
+                    menuSessionManager.refreshSession(contactIdentifier)
+                    messageRepository.logAction(
+                        action = "MENU_INVALID_OPTION",
+                        status = "OPCAO_INVALIDA",
+                        messageId = message.id,
+                        ruleId = activeMenu.ruleId,
+                        details = "Opção inválida \"$input\" digitada no menu."
+                    )
+                    sendDirectReply(message, reply, contactIdentifier, activeMenu.ruleId)
+                    return
+                }
+            }
+
+            // 8. Find matching rule
+            val enabledRules = ruleRepository.getEnabledRulesSync()
+            val matchResult = ruleEngine.findMatchingRule(message, enabledRules)
+
+            if (!matchResult.matched || matchResult.rule == null) {
+                messageRepository.logAction(
+                    action = "RULE_NOT_MATCHED",
+                    status = "SEM_CORRESPONDÊNCIA",
+                    messageId = message.id,
+                    details = "Nenhuma regra compatível (${matchResult.evaluatedRulesCount} regras avaliadas)."
+                )
+                return
+            }
+
+            val rule = matchResult.rule
+            cancelInactivityTimer(contactIdentifier)
+            messageRepository.logAction(
+                action = "RULE_MATCHED",
+                status = "SUCESSO",
+                messageId = message.id,
+                ruleId = rule.id,
+                details = "Regra encontrada: \"${rule.name}\" (Padrão: \"${matchResult.matchedPattern}\", Prioridade: ${rule.priority})"
+            )
+
+            val isEntrarNwRule = rule.name.contains("Entrar NW", ignoreCase = true) ||
+                rule.name.contains("Fluxo de Código", ignoreCase = true) ||
+                rule.responseType.equals("FLOW", ignoreCase = true)
+
+            // If this is a menu rule, activate the menu session for the contact
+            val isMenuRule = rule.responseType.equals("MENU", ignoreCase = true)
+            if (isMenuRule) {
+                val menuDef = MenuDefinition.fromJson(rule.menuData.ifBlank { rule.responseText })
+                menuSessionManager.startSession(contactIdentifier, rule.id, menuDef)
+                messageRepository.logAction(
+                    action = "MENU_STARTED",
+                    status = "SUCESSO",
+                    messageId = message.id,
+                    ruleId = rule.id,
+                    details = "Menu interativo iniciado com ${menuDef.options.size} opções."
+                )
+            }
+
+            // 9. Generate response
+            val reply = if (isEntrarNwRule) {
+                val effectiveSpreadsheetUrl = rule.spreadsheetUrl.ifBlank { spreadsheetUrl }
+                codeFlowManager.startFlowForRequester(
+                    message = message,
+                    contactIdentifier = contactIdentifier,
+                    spreadsheetUrl = effectiveSpreadsheetUrl,
+                    customTemplate = rule.responseText,
+                    delayMin = rule.delayMin,
+                    delayMax = rule.delayMax
+                )
+            } else {
+                responseEngine.generateReply(rule, message)
+            }
+            messageRepository.logAction(
+                action = "REPLY_SCHEDULED",
+                status = "AGENDADA",
+                messageId = message.id,
+                ruleId = rule.id,
+                details = "Resposta: \"${reply.text}\" com atraso de ${reply.delayMs / 1000}s"
+            )
+
+            // 10. Schedule and send reply
+            replyScheduler.scheduleReply(message, reply) { sendResult ->
+                when (sendResult) {
+                    is SendResult.Success -> {
+                        antiLoopEngine.recordSentReply(reply.text)
+                        antiLoopEngine.recordReplySentToContact(contactIdentifier)
+
+                        val shouldLogReplies = settingsRepository.isLogRepliesEnabled.first()
+                        if (shouldLogReplies) {
+                            messageRepository.saveOutgoingReply(message, reply, rule.id)
+                        }
+
+                        messageRepository.logAction(
+                            action = "REPLY_SENT",
+                            status = "ENVIADA",
+                            messageId = message.id,
+                            ruleId = rule.id,
+                            details = "Resposta enviada com sucesso: \"${reply.text}\""
+                        )
+
+                        // Dispara mensagem de follow-up se houver
+                        if (!reply.followUpText.isNullOrBlank()) {
+                            val followUp = Reply(
+                                text = reply.followUpText,
+                                delayMs = reply.followUpDelayMs
+                            )
+                            sendDirectReply(message, followUp, contactIdentifier, rule.id)
+                        } else {
+                            // Inicia o temporizador de inatividade no momento exato em que a resposta foi entregue
+                            updateInactivityMonitoring(contactIdentifier, message)
+                        }
+                    }
+
+                    is SendResult.Error -> {
+                        messageRepository.logAction(
+                            action = "REPLY_FAILED",
+                            status = "FALHA",
+                            messageId = message.id,
+                            ruleId = rule.id,
+                            details = "Não foi possível enviar a resposta.",
+                            error = sendResult.reason
+                        )
+                    }
+                }
+            }
+
+        } catch (e: Exception) {
+            messageRepository.logAction(
+                action = "ERROR",
+                status = "ERRO",
+                messageId = rawMessage.id,
+                details = "Erro interno no processamento da mensagem.",
+                error = e.localizedMessage ?: "Erro inesperado"
+            )
+        }
+    }
+
+    private fun sendDirectReply(
+        message: IncomingMessage,
+        reply: Reply,
+        contactIdentifier: String,
+        ruleId: Long?,
+        isFromInactivity: Boolean = false
+    ) {
+        replyScheduler.scheduleReply(message, reply) { sendResult ->
+            when (sendResult) {
+                is SendResult.Success -> {
+                    antiLoopEngine.recordSentReply(reply.text)
+                    antiLoopEngine.recordReplySentToContact(contactIdentifier)
+
+                    val shouldLogReplies = settingsRepository.isLogRepliesEnabled.first()
+                    if (shouldLogReplies) {
+                        messageRepository.saveOutgoingReply(message, reply, ruleId ?: 0L)
+                    }
+
+                    messageRepository.logAction(
+                        action = "REPLY_SENT",
+                        status = "ENVIADA",
+                        messageId = message.id,
+                        ruleId = ruleId,
+                        details = "Resposta enviada com sucesso: \"${reply.text}\""
+                    )
+
+                    // Dispara mensagem de follow-up se houver
+                    if (!reply.followUpText.isNullOrBlank()) {
+                        val followUp = Reply(
+                            text = reply.followUpText,
+                            delayMs = reply.followUpDelayMs
+                        )
+                        sendDirectReply(message, followUp, contactIdentifier, ruleId, isFromInactivity)
+                    } else if (!isFromInactivity) {
+                        // Inicia o temporizador de inatividade no momento exato em que a resposta foi entregue ao usuário
+                        updateInactivityMonitoring(contactIdentifier, message)
+                    }
+                }
+
+                is SendResult.Error -> {
+                    messageRepository.logAction(
+                        action = "REPLY_FAILED",
+                        status = "FALHA",
+                        messageId = message.id,
+                        ruleId = ruleId,
+                        details = "Falha ao enviar resposta de menu.",
+                        error = sendResult.reason
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Executes the rule matching and response engine in simulation mode without sending actual replies.
+     */
+    suspend fun simulateMessage(
+        rawMessage: IncomingMessage,
+        allRules: List<AutomationRule>? = null
+    ): SimulationResult {
+        var message = rawMessage
+        var isAudioTranscribed = false
+        var transcribedText: String? = null
+
+        if (audioTranscriptionService != null &&
+            (rawMessage.isVoiceNote || audioTranscriptionService.isVoiceNoteNotification(rawMessage.text))) {
+            val transcription = audioTranscriptionService.processVoiceNoteNotification(
+                rawNotificationText = rawMessage.text,
+                senderName = rawMessage.senderName
+            )
+            if (transcription.isVoiceNote && !transcription.transcribedText.isNullOrBlank()) {
+                message = rawMessage.copy(
+                    text = transcription.transcribedText,
+                    isVoiceNote = true,
+                    transcribedFromAudio = true,
+                    originalAudioLabel = transcription.originalIndicator ?: rawMessage.text
+                )
+                isAudioTranscribed = true
+                transcribedText = transcription.transcribedText
+            }
+        }
+
+        // Check active menu session or code flow in simulation
+        val contactIdentifier = rawMessage.senderName ?: rawMessage.conversationId ?: "unknown"
+
+        val spreadsheetUrl = settingsRepository.spreadsheetUrl.first().ifBlank {
+            com.example.domain.spreadsheet.SpreadsheetLookupService.DEFAULT_CONGREGATION_CSV
+        }
+
+        val codeFlowReply = codeFlowManager.handleMessage(message, contactIdentifier, spreadsheetUrl)
+        if (codeFlowReply != null) {
+            val randomizedDelay = Random.nextLong(2000L, 5001L)
+            val finalReply = codeFlowReply.copy(delayMs = randomizedDelay)
+            return SimulationResult(
+                matchResult = MatchResult(matched = true, rule = null, matchedPattern = message.text),
+                generatedReply = finalReply,
+                wouldSend = true,
+                note = "Processado pelo fluxo de consulta de código (atraso de ${randomizedDelay}ms).",
+                isAudioTranscribed = isAudioTranscribed,
+                transcribedText = transcribedText
+            )
+        }
+
+        val activeMenu = menuSessionManager.getActiveSession(contactIdentifier)
+        if (activeMenu != null) {
+            val input = message.text.trim()
+            val lowerInput = input.lowercase()
+            val directMatched = activeMenu.currentMenu.findMatchingOption(input)
+            val isCancelTriggered = (directMatched != null && directMatched.isCancelOption()) ||
+                    lowerInput in listOf("sair", "cancelar", "finalizar", "fim", "cancela")
+
+            if (isCancelTriggered) {
+                menuSessionManager.clearSession(contactIdentifier)
+                val cancelMsg = directMatched?.responseText?.ifBlank { null }
+                    ?: "Atendimento finalizado. Se precisar de mais alguma informação, basta enviar uma mensagem! 👋"
+                val reply = Reply(
+                    text = cancelMsg,
+                    delayMs = 500L
+                )
+                return SimulationResult(
+                    matchResult = MatchResult(matched = true, rule = null, matchedPattern = input),
+                    generatedReply = reply,
+                    wouldSend = true,
+                    note = "Menu encerrado pelo usuário."
+                )
+            }
+
+            val isBackTriggered = (directMatched != null && directMatched.isBackOption()) ||
+                    lowerInput in listOf("voltar", "0", "zero", "retornar", "anterior", "menu anterior")
+
+            if (isBackTriggered) {
+                val prevMenu = menuSessionManager.popSubMenu(contactIdentifier)
+                if (prevMenu != null) {
+                    val replyText = prevMenu.formatForWhatsApp()
+                    val resolvedText = VariableResolver.resolve(
+                        template = replyText,
+                        message = message,
+                        nowTimestamp = System.currentTimeMillis()
+                    )
+                    val reply = Reply(text = resolvedText, delayMs = 500L)
+                    return SimulationResult(
+                        matchResult = MatchResult(matched = true, rule = null, matchedPattern = input),
+                        generatedReply = reply,
+                        wouldSend = true,
+                        note = "Retornou ao menu anterior."
+                    )
+                } else {
+                    val reply = Reply(
+                        text = "Você já está no menu principal.\n\nDigite o número da opção desejada ou envie *cancelar* para encerrar.",
+                        delayMs = 500L
+                    )
+                    return SimulationResult(
+                        matchResult = MatchResult(matched = true, rule = null, matchedPattern = input),
+                        generatedReply = reply,
+                        wouldSend = true,
+                        note = "Já no menu principal."
+                    )
+                }
+            }
+
+            val matchedOption = directMatched
+            if (matchedOption != null) {
+                if (matchedOption.subMenu != null && matchedOption.subMenu.options.isNotEmpty()) {
+                    menuSessionManager.pushSubMenu(contactIdentifier, matchedOption.subMenu)
+                    val subMenuText = matchedOption.subMenu.formatForWhatsApp()
+                    val resolvedOptionText = VariableResolver.resolve(
+                        template = subMenuText,
+                        message = message,
+                        nowTimestamp = System.currentTimeMillis()
+                    )
+                    val reply = Reply(text = resolvedOptionText, delayMs = 500L)
+                    return SimulationResult(
+                        matchResult = MatchResult(matched = true, rule = null, matchedPattern = matchedOption.number),
+                        generatedReply = reply,
+                        wouldSend = true,
+                        note = "Submenu da opção ${matchedOption.number} (${matchedOption.title}) aberto."
+                    )
+                } else {
+                    val responseContent = matchedOption.responseText.ifBlank {
+                        matchedOption.description.ifBlank { matchedOption.title }
+                    }
+                    val resolvedOptionText = VariableResolver.resolve(
+                        template = responseContent,
+                        message = message,
+                        nowTimestamp = System.currentTimeMillis()
+                    )
+                    val reply = Reply(text = resolvedOptionText, delayMs = 500L)
+                    menuSessionManager.clearSession(contactIdentifier)
+                    cancelInactivityTimer(contactIdentifier)
+                    return SimulationResult(
+                        matchResult = MatchResult(matched = true, rule = null, matchedPattern = matchedOption.number),
+                        generatedReply = reply,
+                        wouldSend = true,
+                        note = "Opção ${matchedOption.number} selecionada: \"${matchedOption.title}\""
+                    )
+                }
+            }
+
+            if (input.all { it.isDigit() || it.isWhitespace() } || input.length <= 5) {
+                val invalidMsg = "${activeMenu.currentMenu.invalidOptionMessage}\n\n${activeMenu.currentMenu.formatForWhatsApp()}"
+                val reply = Reply(text = invalidMsg, delayMs = 500L)
+                return SimulationResult(
+                    matchResult = MatchResult(matched = true, rule = null, matchedPattern = input),
+                    generatedReply = reply,
+                    wouldSend = true,
+                    note = "Opção inválida digitada no menu."
+                )
+            }
+        }
+
+        val rules = allRules ?: ruleRepository.getAllRulesSync()
+        val matchResult = ruleEngine.findMatchingRule(message, rules)
+
+        if (!matchResult.matched || matchResult.rule == null) {
+            return SimulationResult(
+                matchResult = matchResult,
+                generatedReply = null,
+                wouldSend = false,
+                note = if (isAudioTranscribed) "Áudio transcrito para: \"$transcribedText\". Nenhuma regra correspondeu." else "Nenhuma regra correspondeu à mensagem de teste.",
+                isAudioTranscribed = isAudioTranscribed,
+                transcribedText = transcribedText
+            )
+        }
+
+        if (matchResult.rule.responseType.equals("MENU", ignoreCase = true)) {
+            val menuDef = MenuDefinition.fromJson(matchResult.rule.menuData.ifBlank { matchResult.rule.responseText })
+            menuSessionManager.startSession(contactIdentifier, matchResult.rule.id, menuDef)
+        }
+
+        val isEntrarNwRule = matchResult.rule.name.contains("Entrar NW", ignoreCase = true) ||
+            matchResult.rule.name.contains("Fluxo de Código", ignoreCase = true) ||
+            matchResult.rule.responseType.equals("FLOW", ignoreCase = true)
+
+        val reply = if (isEntrarNwRule) {
+            val effectiveSpreadsheetUrl = matchResult.rule.spreadsheetUrl.ifBlank { spreadsheetUrl }
+            codeFlowManager.startFlowForRequester(
+                message = message,
+                contactIdentifier = contactIdentifier,
+                spreadsheetUrl = effectiveSpreadsheetUrl,
+                customTemplate = matchResult.rule.responseText,
+                delayMin = matchResult.rule.delayMin,
+                delayMax = matchResult.rule.delayMax
+            )
+        } else {
+            responseEngine.generateReply(matchResult.rule, message)
+        }
+        val audioNote = if (isAudioTranscribed) " (Transcreveu áudio: \"$transcribedText\")" else ""
+        return SimulationResult(
+            matchResult = matchResult,
+            generatedReply = reply,
+            wouldSend = true,
+            note = "Regra \"${matchResult.rule.name}\" venceu com prioridade ${matchResult.rule.priority}.$audioNote",
+            isAudioTranscribed = isAudioTranscribed,
+            transcribedText = transcribedText
+        )
+    }
+}
