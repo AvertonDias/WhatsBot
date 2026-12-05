@@ -3,9 +3,13 @@ package com.example.web
 import android.content.Context
 import android.util.Log
 import com.example.WhatsBotApp
+import com.example.domain.ai.AiAssistantSettings
+import com.example.domain.ai.AiTone
+import com.example.domain.ai.AiUiState
 import com.example.domain.model.AutomationRule
 import com.example.domain.model.IncomingMessage
 import com.example.domain.model.MatchType
+import com.example.domain.spreadsheet.SpreadsheetLookupService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -316,7 +320,235 @@ class WebServerManager(private val context: Context) {
                         }
                     }
                 } catch (e: Exception) {
-                    sendJsonResponse(output, 400, """{"error":"${e.message}"}""")
+                    sendJsonResponse(output, 400, JSONObject().put("error", e.message ?: "Erro ao acionar tomada").toString())
+                }
+            }
+
+            (method == "GET" && path == "/api/ai") -> {
+                if (!authenticatedTokens.contains(token)) {
+                    sendJsonResponse(output, 401, """{"error":"Não autorizado"}""")
+                    return
+                }
+                try {
+                    val ai = settingsRepository.aiAssistantSettings.first()
+                    val audioEnabled = settingsRepository.isAudioTranscriptionEnabled.first()
+                    val audioLang = settingsRepository.audioTranscriptionLanguage.first()
+
+                    val sheetsArray = JSONArray()
+                    ai.knowledgeSpreadsheetUrls.forEach { sheetsArray.put(it) }
+
+                    val tonesArray = JSONArray()
+                    AiTone.entries.forEach { tone ->
+                        tonesArray.put(
+                            JSONObject().apply {
+                                put("value", tone.name)
+                                put("label", tone.label)
+                                put("instruction", tone.instruction)
+                            }
+                        )
+                    }
+
+                    val obj = JSONObject().apply {
+                        put("aiTriggersEnabled", ai.aiTriggersEnabled)
+                        put("enhanceTextRulesWithAi", ai.enhanceTextRulesWithAi)
+                        put("autoReplyOnNoMatch", ai.autoReplyOnNoMatch)
+                        put("includeRulesContext", ai.includeRulesContext)
+                        put("replyInGroups", ai.replyInGroups)
+                        put("tone", ai.tone.name)
+                        put("availableTones", tonesArray)
+                        put("systemPrompt", ai.systemPrompt)
+                        put("defaultSystemPrompt", AiAssistantSettings.DEFAULT_SYSTEM_PROMPT)
+                        put("addAiSignature", ai.addAiSignature)
+                        put("knowledgeSpreadsheetUrls", sheetsArray)
+                        put("audioTranscriptionEnabled", audioEnabled)
+                        put("audioTranscriptionLanguage", audioLang)
+                    }
+                    sendJsonResponse(output, 200, obj.toString())
+                } catch (e: Exception) {
+                    sendJsonResponse(output, 400, JSONObject().put("error", e.message ?: "Erro ao carregar IA").toString())
+                }
+            }
+
+            (method == "POST" && path == "/api/ai") -> {
+                if (!authenticatedTokens.contains(token)) {
+                    sendJsonResponse(output, 401, """{"error":"Não autorizado"}""")
+                    return
+                }
+                try {
+                    val json = JSONObject(body)
+                    val current = settingsRepository.aiAssistantSettings.first()
+
+                    val toneName = json.optString("tone", current.tone.name)
+                    val tone = runCatching { AiTone.valueOf(toneName) }.getOrDefault(current.tone)
+
+                    val rawPrompt = if (json.optBoolean("resetPrompt", false)) {
+                        AiAssistantSettings.DEFAULT_SYSTEM_PROMPT
+                    } else {
+                        json.optString("systemPrompt", current.systemPrompt)
+                            .ifBlank { AiAssistantSettings.DEFAULT_SYSTEM_PROMPT }
+                    }
+
+                    val sheetsList = if (json.has("knowledgeSpreadsheetUrls")) {
+                        val arr = json.optJSONArray("knowledgeSpreadsheetUrls")
+                        val list = mutableListOf<String>()
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                val u = arr.optString(i, "").trim()
+                                if (u.isNotBlank()) list.add(u)
+                            }
+                        }
+                        list.distinct()
+                    } else {
+                        current.knowledgeSpreadsheetUrls
+                    }
+
+                    val updated = AiAssistantSettings(
+                        aiTriggersEnabled = json.optBoolean("aiTriggersEnabled", current.aiTriggersEnabled),
+                        enhanceTextRulesWithAi = json.optBoolean("enhanceTextRulesWithAi", current.enhanceTextRulesWithAi),
+                        autoReplyOnNoMatch = json.optBoolean("autoReplyOnNoMatch", current.autoReplyOnNoMatch),
+                        includeRulesContext = json.optBoolean("includeRulesContext", current.includeRulesContext),
+                        replyInGroups = json.optBoolean("replyInGroups", current.replyInGroups),
+                        tone = tone,
+                        systemPrompt = rawPrompt,
+                        addAiSignature = json.optBoolean("addAiSignature", current.addAiSignature),
+                        knowledgeSpreadsheetUrls = sheetsList
+                    )
+                    settingsRepository.updateAiAssistantSettings(updated)
+
+                    if (json.has("audioTranscriptionEnabled")) {
+                        settingsRepository.setAudioTranscriptionEnabled(json.optBoolean("audioTranscriptionEnabled", true))
+                    }
+                    if (json.has("audioTranscriptionLanguage")) {
+                        val lang = json.optString("audioTranscriptionLanguage", "Português (Brasil)").trim()
+                        if (lang.isNotBlank()) {
+                            settingsRepository.setAudioTranscriptionLanguage(lang)
+                        }
+                    }
+
+                    sendJsonResponse(output, 200, JSONObject().put("success", true).toString())
+                } catch (e: Exception) {
+                    sendJsonResponse(output, 400, JSONObject().put("success", false).put("error", e.message ?: "JSON inválido").toString())
+                }
+            }
+
+            (method == "POST" && path == "/api/ai/spreadsheets/verify") -> {
+                if (!authenticatedTokens.contains(token)) {
+                    sendJsonResponse(output, 401, """{"error":"Não autorizado"}""")
+                    return
+                }
+                try {
+                    val json = JSONObject(body)
+                    val arr = json.optJSONArray("urls")
+                    val urls = mutableListOf<String>()
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val u = arr.optString(i, "").trim()
+                            if (u.isNotBlank()) urls.add(u)
+                        }
+                    }
+                    val statuses = SpreadsheetLookupService.inspectKnowledgeSpreadsheets(urls)
+                    val statusArray = JSONArray()
+                    statuses.forEach { st ->
+                        val headersArr = JSONArray()
+                        st.headers.forEach { headersArr.put(it) }
+                        statusArray.put(
+                            JSONObject().apply {
+                                put("urlOrSource", st.urlOrSource)
+                                put("success", st.success)
+                                put("rowCount", st.rowCount)
+                                put("headers", headersArr)
+                                put("errorMessage", st.errorMessage ?: "")
+                            }
+                        )
+                    }
+                    sendJsonResponse(
+                        output,
+                        200,
+                        JSONObject().put("success", true).put("statuses", statusArray).toString()
+                    )
+                } catch (e: Exception) {
+                    sendJsonResponse(output, 400, JSONObject().put("success", false).put("error", e.message ?: "Erro ao verificar planilhas").toString())
+                }
+            }
+
+            (method == "POST" && path == "/api/ai/test") -> {
+                if (!authenticatedTokens.contains(token)) {
+                    sendJsonResponse(output, 401, """{"error":"Não autorizado"}""")
+                    return
+                }
+                try {
+                    val json = JSONObject(body)
+                    val sampleMessage = json.optString("message", "").trim()
+                    if (sampleMessage.isBlank()) {
+                        sendJsonResponse(output, 400, JSONObject().put("success", false).put("error", "Digite uma mensagem de exemplo para testar a IA.").toString())
+                        return
+                    }
+                    val sampleSenderName = json.optString("senderName", "Maria Silva").trim().ifBlank { "Maria Silva" }
+                    val saved = settingsRepository.aiAssistantSettings.first()
+                    val draftJson = json.optJSONObject("draftSettings")
+                    val effectiveSettings = if (draftJson != null) {
+                        val toneName = draftJson.optString("tone", saved.tone.name)
+                        val tone = runCatching { AiTone.valueOf(toneName) }.getOrDefault(saved.tone)
+                        val sheets = if (draftJson.has("knowledgeSpreadsheetUrls")) {
+                            val arr = draftJson.optJSONArray("knowledgeSpreadsheetUrls")
+                            val list = mutableListOf<String>()
+                            if (arr != null) {
+                                for (i in 0 until arr.length()) {
+                                    val u = arr.optString(i, "").trim()
+                                    if (u.isNotBlank()) list.add(u)
+                                }
+                            }
+                            list.distinct()
+                        } else {
+                            saved.knowledgeSpreadsheetUrls
+                        }
+                        AiAssistantSettings(
+                            aiTriggersEnabled = draftJson.optBoolean("aiTriggersEnabled", saved.aiTriggersEnabled),
+                            enhanceTextRulesWithAi = draftJson.optBoolean("enhanceTextRulesWithAi", saved.enhanceTextRulesWithAi),
+                            autoReplyOnNoMatch = draftJson.optBoolean("autoReplyOnNoMatch", saved.autoReplyOnNoMatch),
+                            includeRulesContext = draftJson.optBoolean("includeRulesContext", saved.includeRulesContext),
+                            replyInGroups = draftJson.optBoolean("replyInGroups", saved.replyInGroups),
+                            tone = tone,
+                            systemPrompt = draftJson.optString("systemPrompt", saved.systemPrompt)
+                                .ifBlank { AiAssistantSettings.DEFAULT_SYSTEM_PROMPT },
+                            addAiSignature = draftJson.optBoolean("addAiSignature", saved.addAiSignature),
+                            knowledgeSpreadsheetUrls = sheets
+                        )
+                    } else {
+                        saved
+                    }
+
+                    val activeRules = ruleRepository.getEnabledRulesSync()
+                    var replyResult = ""
+                    var errorResult: String? = null
+                    app.aiReplyService.streamTestReply(
+                        sampleIncomingText = sampleMessage,
+                        settings = effectiveSettings,
+                        activeRules = activeRules,
+                        sampleSenderName = sampleSenderName
+                    ).collect { uiState ->
+                        when (uiState) {
+                            is AiUiState.Success -> replyResult = uiState.text
+                            is AiUiState.Error -> errorResult = uiState.message
+                            else -> Unit
+                        }
+                    }
+
+                    if (errorResult != null) {
+                        sendJsonResponse(
+                            output,
+                            400,
+                            JSONObject().put("success", false).put("error", errorResult).toString()
+                        )
+                    } else {
+                        sendJsonResponse(
+                            output,
+                            200,
+                            JSONObject().put("success", true).put("reply", replyResult).toString()
+                        )
+                    }
+                } catch (e: Exception) {
+                    sendJsonResponse(output, 400, JSONObject().put("success", false).put("error", e.message ?: "Falha ao testar IA").toString())
                 }
             }
 

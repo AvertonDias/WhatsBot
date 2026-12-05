@@ -947,39 +947,29 @@ Andrade,Rosálina,4679-6209,-
         return partialMatches
     }
 
-    private fun parseCsvRow(line: String, separator: Char): List<String> {
-        val cells = mutableListOf<String>()
-        val current = StringBuilder()
+    private fun detectCsvSeparator(csvText: String): Char {
         var inQuotes = false
+        var tabs = 0
+        var semis = 0
+        var commas = 0
+        val limit = minOf(csvText.length, 4000)
         var i = 0
-        while (i < line.length) {
-            val ch = line[i]
+        while (i < limit) {
+            val ch = csvText[i]
             when {
                 ch == '"' -> {
-                    if (inQuotes && i + 1 < line.length && line[i + 1] == '"') {
-                        current.append('"')
+                    if (inQuotes && i + 1 < limit && csvText[i + 1] == '"') {
                         i++
                     } else {
                         inQuotes = !inQuotes
                     }
                 }
-                ch == separator && !inQuotes -> {
-                    cells.add(current.toString().trim())
-                    current.clear()
-                }
-                else -> current.append(ch)
+                !inQuotes && ch == '\t' -> tabs++
+                !inQuotes && ch == ';' -> semis++
+                !inQuotes && ch == ',' -> commas++
             }
             i++
         }
-        cells.add(current.toString().trim())
-        return cells
-    }
-
-    private fun detectCsvSeparator(lines: List<String>): Char {
-        val sample = lines.take(5).joinToString("\n")
-        val tabs = sample.count { it == '\t' }
-        val semis = sample.count { it == ';' }
-        val commas = sample.count { it == ',' }
         return when {
             tabs > semis && tabs > commas -> '\t'
             semis > commas -> ';'
@@ -987,11 +977,59 @@ Andrade,Rosálina,4679-6209,-
         }
     }
 
+    private fun parseAllCsvRows(csvText: String, separator: Char): List<List<String>> {
+        val rows = mutableListOf<List<String>>()
+        var currentRow = mutableListOf<String>()
+        val currentCell = StringBuilder()
+        var inQuotes = false
+        var i = 0
+        val len = csvText.length
+
+        while (i < len) {
+            val ch = csvText[i]
+            when {
+                ch == '"' -> {
+                    if (inQuotes && i + 1 < len && csvText[i + 1] == '"') {
+                        currentCell.append('"')
+                        i++
+                    } else {
+                        inQuotes = !inQuotes
+                    }
+                }
+                ch == separator && !inQuotes -> {
+                    currentRow.add(currentCell.toString().trim())
+                    currentCell.clear()
+                }
+                (ch == '\n' || ch == '\r') && !inQuotes -> {
+                    if (ch == '\r' && i + 1 < len && csvText[i + 1] == '\n') {
+                        i++
+                    }
+                    currentRow.add(currentCell.toString().trim())
+                    currentCell.clear()
+                    if (currentRow.any { it.isNotBlank() }) {
+                        rows.add(currentRow)
+                    }
+                    currentRow = mutableListOf()
+                }
+                else -> currentCell.append(ch)
+            }
+            i++
+        }
+
+        if (currentCell.isNotEmpty() || currentRow.isNotEmpty()) {
+            currentRow.add(currentCell.toString().trim())
+            if (currentRow.any { it.isNotBlank() }) {
+                rows.add(currentRow)
+            }
+        }
+
+        return rows
+    }
+
     private fun parseTableRows(csvText: String): Pair<List<String>, List<List<String>>> {
-        val lines = csvText.lines().map { it.trim() }.filter { it.isNotBlank() }
-        if (lines.isEmpty()) return emptyList<String>() to emptyList()
-        val sep = detectCsvSeparator(lines)
-        val parsed = lines.map { parseCsvRow(it, sep) }.filter { row -> row.any { it.isNotBlank() } }
+        if (csvText.isBlank()) return emptyList<String>() to emptyList()
+        val sep = detectCsvSeparator(csvText)
+        val parsed = parseAllCsvRows(csvText, sep)
         if (parsed.isEmpty()) return emptyList<String>() to emptyList()
         val headers = parsed.first().mapIndexed { idx, h -> h.ifBlank { "Coluna_${getColumnLetter(idx)}" } }
         val rows = parsed.drop(1)
@@ -1067,8 +1105,8 @@ Andrade,Rosálina,4679-6209,-
                 .take(35)
                 .map { it.third }
 
-            val topRows = if (relevantRows.size < 45) {
-                val remainingQuota = 45 - relevantRows.size
+            val topRows = if (relevantRows.size < 60) {
+                val remainingQuota = 60 - relevantRows.size
                 val relevantSet = relevantRows.toSet()
                 rows.filterNot { it in relevantSet }.take(remainingQuota)
             } else {
@@ -1076,7 +1114,7 @@ Andrade,Rosálina,4679-6209,-
             }
 
             val selectedRows = relevantRows + topRows
-            var charBudget = 4500
+            var charBudget = 6000
             for (cells in selectedRows) {
                 val formattedPairs = cells.mapIndexedNotNull { colIdx, cell ->
                     val valTrim = cell.trim()

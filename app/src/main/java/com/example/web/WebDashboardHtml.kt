@@ -934,6 +934,12 @@ object WebDashboardHtml {
                 </a>
             </li>
             <li>
+                <a class="menu-item-link" data-target="view-ia" onclick="switchView('view-ia', 'Assistente IA')">
+                    <span class="menu-icon">✨</span>
+                    <span>Assistente IA</span>
+                </a>
+            </li>
+            <li>
                 <a class="menu-item-link" data-target="view-tuya" onclick="switchView('view-tuya', 'Tomada Tuya')">
                     <span class="menu-icon">⚡</span>
                     <span>Tomada Tuya</span>
@@ -1134,6 +1140,10 @@ object WebDashboardHtml {
                                     <span>Termina com</span>
                                 </label>
                                 <label class="radio-option">
+                                    <input type="radio" name="match_type" value="SIMILARITY">
+                                    <span>Similaridade (tolerante a erros)</span>
+                                </label>
+                                <label class="radio-option">
                                     <input type="radio" name="match_type" value="REGEX">
                                     <span>Expressão regular (Regex)</span>
                                 </label>
@@ -1154,6 +1164,10 @@ object WebDashboardHtml {
                                 <label class="radio-option">
                                     <input type="radio" name="response_type" value="FLOW" onchange="toggleResponseType('FLOW')">
                                     <span>Fluxo Interativo de Código</span>
+                                </label>
+                                <label class="radio-option">
+                                    <input type="radio" name="response_type" value="AI" onchange="toggleResponseType('AI')">
+                                    <span>✨ IA (Gemini)</span>
                                 </label>
                             </div>
 
@@ -1494,7 +1508,219 @@ object WebDashboardHtml {
             </div>
         </section>
 
-        <!-- ==================== TELA 6: TOMADA TUYA & BATERIA ==================== -->
+        <!-- ==================== TELA 6: ASSISTENTE IA (GEMINI) ==================== -->
+        <section id="view-ia" class="view-section">
+            <div class="split-grid-2">
+                <!-- COLUNA ESQUERDA: CONFIGURAÇÕES PRINCIPAIS DA IA -->
+                <div class="card">
+                    <div class="card-header-row">
+                        <div>
+                            <div class="card-title">✨ Assistente IA nas Respostas (Gemini)</div>
+                            <div style="font-size: 13px; color: var(--text-muted); margin-top: 4px;">
+                                A IA responde apenas quando um gatilho configurado for ativado (ou quando você habilitar respostas livres).
+                            </div>
+                        </div>
+                    </div>
+
+                    <form id="ai-settings-form" onsubmit="saveAiSettingsFromWeb(event)">
+                        <div class="sub-config-card" style="margin-top: 0; margin-bottom: 16px; display: flex; flex-direction: column; gap: 12px;">
+                            <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
+                                <div>
+                                    <div style="font-weight: 700; font-size: 14px;">Ativar IA nas regras com gatilho</div>
+                                    <div style="font-size: 12px; color: var(--text-muted);">Permite que regras do tipo ✨ IA respondam automaticamente quando o gatilho corresponder.</div>
+                                </div>
+                                <label class="switch">
+                                    <input type="checkbox" id="ai-triggers-enabled" checked>
+                                    <span class="slider"></span>
+                                </label>
+                            </div>
+
+                            <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--card-border); padding-top: 10px;">
+                                <div>
+                                    <div style="font-weight: 700; font-size: 13px;">Adaptar respostas de Texto com IA</div>
+                                    <div style="font-size: 12px; color: var(--text-muted);">Personaliza o texto das regras comuns com IA mantendo dados e links intactos.</div>
+                                </div>
+                                <label class="switch">
+                                    <input type="checkbox" id="ai-enhance-text-rules">
+                                    <span class="slider"></span>
+                                </label>
+                            </div>
+
+                            <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--card-border); padding-top: 10px;">
+                                <div>
+                                    <div style="font-weight: 700; font-size: 13px;">Responder também mensagens sem gatilho</div>
+                                    <div style="font-size: 12px; color: var(--text-muted);">Desativado por padrão: ative apenas se quiser respostas da IA mesmo sem regra correspondente.</div>
+                                </div>
+                                <label class="switch">
+                                    <input type="checkbox" id="ai-auto-reply-no-match">
+                                    <span class="slider"></span>
+                                </label>
+                            </div>
+
+                            <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--card-border); padding-top: 10px;">
+                                <div>
+                                    <div style="font-weight: 700; font-size: 13px;">Usar regras ativas como contexto</div>
+                                    <div style="font-size: 12px; color: var(--text-muted);">Permite que a IA consulte links e informações das suas regras ativas.</div>
+                                </div>
+                                <label class="switch">
+                                    <input type="checkbox" id="ai-include-rules-context" checked>
+                                    <span class="slider"></span>
+                                </label>
+                            </div>
+
+                            <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--card-border); padding-top: 10px;">
+                                <div>
+                                    <div style="font-weight: 700; font-size: 13px;">Responder com IA em grupos</div>
+                                    <div style="font-size: 12px; color: var(--text-muted);">Por padrão responde apenas em conversas individuais.</div>
+                                </div>
+                                <label class="switch">
+                                    <input type="checkbox" id="ai-reply-in-groups">
+                                    <span class="slider"></span>
+                                </label>
+                            </div>
+
+                            <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--card-border); padding-top: 10px;">
+                                <div>
+                                    <div style="font-weight: 700; font-size: 13px;">Assinatura discreta de IA</div>
+                                    <div style="font-size: 12px; color: var(--text-muted);">Adiciona "✨ Resposta assistida por IA" ao final.</div>
+                                </div>
+                                <label class="switch">
+                                    <input type="checkbox" id="ai-add-signature">
+                                    <span class="slider"></span>
+                                </label>
+                            </div>
+                        </div>
+
+                        <!-- TOM DE VOZ -->
+                        <div class="form-group">
+                            <label class="form-label">Tom de Voz</label>
+                            <div class="radio-options-row">
+                                <label class="radio-option">
+                                    <input type="radio" name="ai_tone" value="FRIENDLY" checked>
+                                    <span>Amigável</span>
+                                </label>
+                                <label class="radio-option">
+                                    <input type="radio" name="ai_tone" value="PROFESSIONAL">
+                                    <span>Profissional</span>
+                                </label>
+                                <label class="radio-option">
+                                    <input type="radio" name="ai_tone" value="DIRECT">
+                                    <span>Direto</span>
+                                </label>
+                                <label class="radio-option">
+                                    <input type="radio" name="ai_tone" value="FORMAL">
+                                    <span>Formal</span>
+                                </label>
+                            </div>
+                        </div>
+
+                        <!-- INSTRUÇÕES / CONTEXTO -->
+                        <div class="form-group">
+                            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                                <label class="form-label" for="ai-system-prompt" style="margin-bottom: 0;">Instruções / Contexto para a IA</label>
+                                <button type="button" class="btn btn-sm btn-clear" onclick="resetAiDefaultPrompt()">Restaurar padrão</button>
+                            </div>
+                            <textarea id="ai-system-prompt" class="form-control form-textarea" style="min-height: 120px;" placeholder="Descreva como a IA deve responder..."></textarea>
+                            <small style="color: var(--text-muted); font-size: 11px;">A IA sempre usa o nome real da pessoa e nunca chama ninguém de "cliente".</small>
+                        </div>
+
+                        <!-- TRANSCRIÇÃO DE ÁUDIOS -->
+                        <div class="form-section-title">🎙️ Transcrição de Áudios e Mensagens de Voz (IA)</div>
+                        <div class="sub-config-card" style="margin-bottom: 16px;">
+                            <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px;">
+                                <div>
+                                    <div style="font-weight: 700; font-size: 13px;">Transcrever Áudios Automaticamente</div>
+                                    <div style="font-size: 12px; color: var(--text-muted);">Converte áudios recebidos em texto para corresponder gatilhos e responder com IA.</div>
+                                </div>
+                                <label class="switch">
+                                    <input type="checkbox" id="ai-audio-transcription-enabled" checked>
+                                    <span class="slider"></span>
+                                </label>
+                            </div>
+                            <div class="form-group" style="margin-bottom: 0;">
+                                <label class="form-label" for="ai-audio-transcription-lang">Idioma Principal de Transcrição</label>
+                                <input type="text" id="ai-audio-transcription-lang" class="form-control" value="Português (Brasil)" placeholder="Ex: Português (Brasil)">
+                            </div>
+                        </div>
+
+                        <div class="buttons-row">
+                            <button type="submit" class="btn">
+                                <span>💾</span> SALVAR CONFIGURAÇÕES DA IA
+                            </button>
+                        </div>
+                    </form>
+                </div>
+
+                <!-- COLUNA DIREITA: PLANILHAS COM AS RESPOSTAS PRINCIPAIS + TESTADOR DA IA -->
+                <div>
+                    <!-- PLANILHAS COM AS RESPOSTAS PRINCIPAIS -->
+                    <div class="card">
+                        <div class="card-header-row">
+                            <div>
+                                <div class="card-title">📊 Planilhas com as Respostas Principais</div>
+                                <div style="font-size: 12px; color: var(--text-muted); margin-top: 4px;">
+                                    Adicione uma ou mais planilhas (Google Sheets público ou CSV) para a IA consultar ao gerar respostas.
+                                </div>
+                            </div>
+                        </div>
+
+                        <div id="ai-spreadsheets-list" style="margin-bottom: 14px;">
+                            <div class="empty-table-msg">Nenhuma planilha adicionada ainda.</div>
+                        </div>
+
+                        <div class="form-group">
+                            <label class="form-label" for="ai-spreadsheet-input">Link da planilha (Google Sheets ou CSV)</label>
+                            <textarea id="ai-spreadsheet-input" class="form-control" style="min-height: 68px;" placeholder="https://docs.google.com/spreadsheets/d/..."></textarea>
+                            <small style="color: var(--text-muted); font-size: 11px;">
+                                Cole um link por vez ou vários (um por linha). No Google Sheets, deixe como "Qualquer pessoa com o link pode ver".
+                            </small>
+                        </div>
+
+                        <div class="buttons-row" style="margin-top: 10px;">
+                            <button type="button" class="btn btn-outline" onclick="addAiSpreadsheetsFromInput()">
+                                <span>+</span> ADICIONAR
+                            </button>
+                            <button type="button" class="btn btn-secondary" id="ai-verify-sheets-btn" onclick="verifyAiSpreadsheetsFromWeb()">
+                                <span>🔄</span> VERIFICAR PLANILHAS
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- TESTAR RESPOSTA DA IA -->
+                    <div class="card">
+                        <div class="card-header-row">
+                            <div>
+                                <div class="card-title">🧪 Testar Resposta da IA</div>
+                                <div style="font-size: 12px; color: var(--text-muted); margin-top: 4px;">
+                                    Simule uma mensagem para ver como a IA Gemini responderá usando o nome da pessoa, suas instruções, regras e planilhas.
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="form-group">
+                            <label class="form-label" for="ai-test-sender">Nome da pessoa (teste)</label>
+                            <input type="text" id="ai-test-sender" class="form-control" value="Maria Silva" placeholder="Ex: Maria Silva">
+                        </div>
+
+                        <div class="form-group">
+                            <label class="form-label" for="ai-test-message">Mensagem simulada da pessoa</label>
+                            <textarea id="ai-test-message" class="form-control" style="min-height: 76px;">Olá! Qual o horário da reunião de hoje?</textarea>
+                        </div>
+
+                        <button type="button" class="btn" id="ai-run-test-btn" style="width: 100%;" onclick="runAiTestFromWeb()">
+                            <span>✨</span> GERAR RESPOSTA DE TESTE
+                        </button>
+
+                        <div id="ai-test-result-box" class="sub-config-card" style="display: none; margin-top: 14px;">
+                            <div id="ai-test-result-title" style="font-size: 12px; font-weight: 800; color: var(--primary-dark); margin-bottom: 6px;">✨ Resposta da IA:</div>
+                            <div id="ai-test-result-text" style="font-size: 14px; line-height: 1.5; white-space: pre-wrap;"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- ==================== TELA 7: TOMADA TUYA & BATERIA ==================== -->
         <section id="view-tuya" class="view-section">
             <div class="card" style="max-width: 780px; margin: 0 auto;">
                 <div class="card-header-row">
@@ -1670,6 +1896,7 @@ object WebDashboardHtml {
             if (viewId === 'view-regras') loadRules();
             if (viewId === 'view-etiquetas') loadTags();
             if (viewId === 'view-relatorios') loadReportData();
+            if (viewId === 'view-ia') loadAiSettings();
             if (viewId === 'view-tuya') loadTuyaSettings();
         }
 
@@ -1850,10 +2077,12 @@ object WebDashboardHtml {
                 const patText = (r.patterns && r.patterns.length > 0) ? r.patterns.join(', ') : 'Qualquer mensagem';
                 const isFlow = (r.responseType && r.responseType.toUpperCase() === 'FLOW') || (r.name && r.name.toLowerCase().indexOf('entrar nw') !== -1);
                 const isMenu = r.responseType === 'MENU';
+                const isAi = r.responseType && r.responseType.toUpperCase() === 'AI';
 
                 let replySnippet = r.responseText || '🤖 [Resposta Automática]';
                 if (isMenu) replySnippet = '📋 [Menu Interativo]';
                 else if (isFlow) replySnippet = '⚡ [Fluxo Interativo de Código]';
+                else if (isAi) replySnippet = r.responseText ? ('✨ ' + r.responseText) : '✨ [Resposta gerada por IA Gemini]';
 
                 const activeId = document.getElementById('rule-id').value;
                 const isSelected = activeId == r.id;
@@ -1861,6 +2090,7 @@ object WebDashboardHtml {
                 let typeBadge = '<span class="rule-badge type-text">Texto</span>';
                 if (isMenu) typeBadge = '<span class="rule-badge type-menu">Menu</span>';
                 else if (isFlow) typeBadge = '<span class="rule-badge type-flow">Fluxo</span>';
+                else if (isAi) typeBadge = '<span class="rule-badge" style="background: #EEF2FF; color: #4338CA;">✨ IA</span>';
 
                 const statusBadge = r.enabled
                     ? '<span class="rule-badge active">Ativo</span>'
@@ -1929,12 +2159,14 @@ object WebDashboardHtml {
                 radio.checked = (radio.value === r.matchType);
             });
 
-            // Response type (TEXT, MENU, FLOW)
+            // Response type (TEXT, MENU, FLOW, AI)
             const isMenu = r.responseType === 'MENU';
             const isFlow = (r.responseType && r.responseType.toUpperCase() === 'FLOW') || (r.name && r.name.toLowerCase().indexOf('entrar nw') !== -1);
+            const isAi = r.responseType && r.responseType.toUpperCase() === 'AI';
             let effectiveType = 'TEXT';
             if (isMenu) effectiveType = 'MENU';
             else if (isFlow) effectiveType = 'FLOW';
+            else if (isAi) effectiveType = 'AI';
 
             const rRadios = document.getElementsByName('response_type');
             rRadios.forEach(radio => {
@@ -2046,9 +2278,15 @@ object WebDashboardHtml {
                 menuBox.style.display = 'none';
             }
 
+            const replyElem = document.getElementById('rule-reply');
+            if (replyElem) {
+                replyElem.placeholder = (type === 'AI')
+                    ? 'Instruções específicas para a IA responder este gatilho (opcional; se vazio, usa as instruções e planilhas da IA)...'
+                    : 'Digite a mensagem de resposta...';
+            }
+
             if (type === 'FLOW') {
-                const replyElem = document.getElementById('rule-reply');
-                if (!replyElem.value || replyElem.value.trim().length === 0) {
+                if (replyElem && (!replyElem.value || replyElem.value.trim().length === 0)) {
                     replyElem.value = "Olá #Primeiro_Nome!\n\nEssa é uma mensagem automática 🤖\n\nEm Conecte-se à sua congregação, use as seguintes informações:\n\nNOTA: Nessa tela, na parte inferior toque em Selecionar o idioma (Select Language) e escolha Portuguese (Brazil)\n\nSelecione América do Sul\n\nID da congregação:\n\n#Congregacao_ID\n\nPIN da congregação:\n\n#PIN_Congregacao\n\nPrimeiro nome: #Primeiro_Nome\nPIN: #PIN";
                 }
             }
@@ -2655,6 +2893,305 @@ object WebDashboardHtml {
                 }
             } catch (err) {
                 showToast('Falha na rede ao acionar tomada', false);
+            }
+        }
+
+        // ==================== ASSISTENTE IA (GEMINI) ====================
+        let aiSpreadsheetsCache = [];
+        let aiSpreadsheetStatusesCache = {};
+        let aiDefaultPromptCache = '';
+
+        function mergePendingAiSpreadsheets() {
+            const inputEl = document.getElementById('ai-spreadsheet-input');
+            const raw = inputEl ? inputEl.value : '';
+            const pending = raw
+                .split(/\r?\n/)
+                .map(s => s.trim())
+                .filter(s => s.length > 0);
+            const merged = [];
+            aiSpreadsheetsCache.concat(pending).forEach(item => {
+                if (item && merged.indexOf(item) === -1) merged.push(item);
+            });
+            return merged;
+        }
+
+        function renderAiSpreadsheetsList() {
+            const container = document.getElementById('ai-spreadsheets-list');
+            if (!container) return;
+            container.innerHTML = '';
+
+            if (!aiSpreadsheetsCache || aiSpreadsheetsCache.length === 0) {
+                const emptyDiv = document.createElement('div');
+                emptyDiv.className = 'empty-table-msg';
+                emptyDiv.textContent = 'Nenhuma planilha adicionada ainda.';
+                container.appendChild(emptyDiv);
+                return;
+            }
+
+            aiSpreadsheetsCache.forEach((url, idx) => {
+                const card = document.createElement('div');
+                card.style.cssText = 'background:#F8FAFC; border:1px solid var(--card-border); border-radius:10px; padding:10px 12px; margin-bottom:8px;';
+
+                const topRow = document.createElement('div');
+                topRow.style.cssText = 'display:flex; justify-content:space-between; align-items:flex-start; gap:8px;';
+
+                const infoCol = document.createElement('div');
+                infoCol.style.cssText = 'flex:1; min-width:0;';
+
+                const titleEl = document.createElement('div');
+                titleEl.style.cssText = 'font-size:11px; font-weight:800; color:var(--primary-dark);';
+                titleEl.textContent = 'Planilha ' + (idx + 1);
+
+                const urlEl = document.createElement('div');
+                urlEl.style.cssText = 'font-size:12px; color:var(--text-main); word-break:break-all; margin-top:2px;';
+                urlEl.textContent = url;
+
+                infoCol.appendChild(titleEl);
+                infoCol.appendChild(urlEl);
+
+                const delBtn = document.createElement('button');
+                delBtn.type = 'button';
+                delBtn.className = 'action-icon-btn delete';
+                delBtn.title = 'Remover planilha';
+                delBtn.textContent = '✕';
+                delBtn.onclick = () => removeAiSpreadsheetAt(idx);
+
+                topRow.appendChild(infoCol);
+                topRow.appendChild(delBtn);
+                card.appendChild(topRow);
+
+                const st = aiSpreadsheetStatusesCache[url];
+                if (st) {
+                    const stEl = document.createElement('div');
+                    stEl.style.cssText = 'font-size:11px; font-weight:600; margin-top:6px; color:' + (st.success ? '#15803D' : '#B91C1C') + ';';
+                    if (st.success) {
+                        const colsPreview = (st.headers || []).slice(0, 4).join(', ');
+                        stEl.textContent = '✅ ' + st.rowCount + ' linhas carregadas' + (colsPreview ? ' (' + colsPreview + ')' : '');
+                    } else {
+                        stEl.textContent = '⚠️ ' + (st.errorMessage || 'Erro ao acessar planilha');
+                    }
+                    card.appendChild(stEl);
+                }
+
+                container.appendChild(card);
+            });
+        }
+
+        async function loadAiSettings() {
+            try {
+                const res = await fetch('/api/ai', {
+                    headers: { 'X-Auth-Token': authToken }
+                });
+                if (!res.ok) return;
+                const data = await res.json();
+
+                document.getElementById('ai-triggers-enabled').checked = !!data.aiTriggersEnabled;
+                document.getElementById('ai-enhance-text-rules').checked = !!data.enhanceTextRulesWithAi;
+                document.getElementById('ai-auto-reply-no-match').checked = !!data.autoReplyOnNoMatch;
+                document.getElementById('ai-include-rules-context').checked = data.includeRulesContext !== false;
+                document.getElementById('ai-reply-in-groups').checked = !!data.replyInGroups;
+                document.getElementById('ai-add-signature').checked = !!data.addAiSignature;
+
+                const toneRadios = document.getElementsByName('ai_tone');
+                toneRadios.forEach(r => { r.checked = (r.value === (data.tone || 'FRIENDLY')); });
+
+                aiDefaultPromptCache = data.defaultSystemPrompt || '';
+                document.getElementById('ai-system-prompt').value = data.systemPrompt || aiDefaultPromptCache;
+
+                document.getElementById('ai-audio-transcription-enabled').checked = data.audioTranscriptionEnabled !== false;
+                document.getElementById('ai-audio-transcription-lang').value = data.audioTranscriptionLanguage || 'Português (Brasil)';
+
+                aiSpreadsheetsCache = Array.isArray(data.knowledgeSpreadsheetUrls) ? data.knowledgeSpreadsheetUrls.slice() : [];
+                renderAiSpreadsheetsList();
+            } catch (e) {
+                showToast('Erro ao carregar configurações da IA', false);
+            }
+        }
+
+        function resetAiDefaultPrompt() {
+            if (aiDefaultPromptCache) {
+                document.getElementById('ai-system-prompt').value = aiDefaultPromptCache;
+                showToast('Instruções padrão restauradas (clique em Salvar para aplicar)');
+            }
+        }
+
+        function collectAiPayloadFromForm(mergedSheets) {
+            let selectedTone = 'FRIENDLY';
+            document.getElementsByName('ai_tone').forEach(r => { if (r.checked) selectedTone = r.value; });
+
+            return {
+                aiTriggersEnabled: document.getElementById('ai-triggers-enabled').checked,
+                enhanceTextRulesWithAi: document.getElementById('ai-enhance-text-rules').checked,
+                autoReplyOnNoMatch: document.getElementById('ai-auto-reply-no-match').checked,
+                includeRulesContext: document.getElementById('ai-include-rules-context').checked,
+                replyInGroups: document.getElementById('ai-reply-in-groups').checked,
+                addAiSignature: document.getElementById('ai-add-signature').checked,
+                tone: selectedTone,
+                systemPrompt: document.getElementById('ai-system-prompt').value,
+                knowledgeSpreadsheetUrls: mergedSheets,
+                audioTranscriptionEnabled: document.getElementById('ai-audio-transcription-enabled').checked,
+                audioTranscriptionLanguage: document.getElementById('ai-audio-transcription-lang').value.trim() || 'Português (Brasil)'
+            };
+        }
+
+        async function persistAiSettingsPayload(payload, successMsg) {
+            const res = await fetch('/api/ai', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-Auth-Token': authToken
+                },
+                body: JSON.stringify(payload)
+            });
+            const data = await res.json();
+            if (data.success) {
+                if (successMsg) showToast(successMsg);
+                return true;
+            } else {
+                showToast('Erro ao salvar IA: ' + (data.error || 'Erro desconhecido'), false);
+                return false;
+            }
+        }
+
+        async function saveAiSettingsFromWeb(event) {
+            if (event) event.preventDefault();
+            const mergedSheets = mergePendingAiSpreadsheets();
+            aiSpreadsheetsCache = mergedSheets;
+            const inputEl = document.getElementById('ai-spreadsheet-input');
+            if (inputEl) inputEl.value = '';
+            renderAiSpreadsheetsList();
+
+            const payload = collectAiPayloadFromForm(mergedSheets);
+            try {
+                await persistAiSettingsPayload(payload, 'Configurações da IA salvas com sucesso!');
+            } catch (e) {
+                showToast('Falha na comunicação com o servidor', false);
+            }
+        }
+
+        async function addAiSpreadsheetsFromInput() {
+            const inputEl = document.getElementById('ai-spreadsheet-input');
+            if (!inputEl || !inputEl.value.trim()) {
+                showToast('Cole ao menos um link de planilha antes de adicionar.', false);
+                return;
+            }
+            const merged = mergePendingAiSpreadsheets();
+            aiSpreadsheetsCache = merged;
+            inputEl.value = '';
+            renderAiSpreadsheetsList();
+            try {
+                await persistAiSettingsPayload(collectAiPayloadFromForm(merged), 'Planilha adicionada e salva!');
+            } catch (e) {
+                showToast('Erro ao salvar planilha', false);
+            }
+        }
+
+        async function removeAiSpreadsheetAt(index) {
+            aiSpreadsheetsCache = aiSpreadsheetsCache.filter((_, i) => i !== index);
+            renderAiSpreadsheetsList();
+            try {
+                await persistAiSettingsPayload(collectAiPayloadFromForm(aiSpreadsheetsCache), 'Planilha removida!');
+            } catch (e) {
+                showToast('Erro ao remover planilha', false);
+            }
+        }
+
+        async function verifyAiSpreadsheetsFromWeb() {
+            const merged = mergePendingAiSpreadsheets();
+            if (merged.length === 0) {
+                showToast('Adicione pelo menos uma planilha para verificar.', false);
+                return;
+            }
+            const inputEl = document.getElementById('ai-spreadsheet-input');
+            if (inputEl && inputEl.value.trim()) {
+                aiSpreadsheetsCache = merged;
+                inputEl.value = '';
+                renderAiSpreadsheetsList();
+                await persistAiSettingsPayload(collectAiPayloadFromForm(merged), null);
+            }
+
+            const btn = document.getElementById('ai-verify-sheets-btn');
+            if (btn) btn.disabled = true;
+            showToast('Verificando planilhas...');
+
+            try {
+                const res = await fetch('/api/ai/spreadsheets/verify', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-Auth-Token': authToken
+                    },
+                    body: JSON.stringify({ urls: merged })
+                });
+                const data = await res.json();
+                if (data.success && Array.isArray(data.statuses)) {
+                    data.statuses.forEach(st => {
+                        aiSpreadsheetStatusesCache[st.urlOrSource] = st;
+                    });
+                    renderAiSpreadsheetsList();
+                    const okCount = data.statuses.filter(s => s.success).length;
+                    showToast(okCount + ' de ' + data.statuses.length + ' planilha(s) verificada(s)!', okCount === data.statuses.length);
+                } else {
+                    showToast(data.error || 'Erro ao verificar planilhas', false);
+                }
+            } catch (e) {
+                showToast('Falha ao verificar planilhas', false);
+            } finally {
+                if (btn) btn.disabled = false;
+            }
+        }
+
+        async function runAiTestFromWeb() {
+            const msg = document.getElementById('ai-test-message').value.trim();
+            const senderName = document.getElementById('ai-test-sender').value.trim() || 'Maria Silva';
+            if (!msg) {
+                showToast('Digite uma mensagem de exemplo para testar a IA.', false);
+                return;
+            }
+
+            const btn = document.getElementById('ai-run-test-btn');
+            const box = document.getElementById('ai-test-result-box');
+            const titleEl = document.getElementById('ai-test-result-title');
+            const textEl = document.getElementById('ai-test-result-text');
+
+            if (btn) btn.disabled = true;
+            box.style.display = 'block';
+            titleEl.style.color = 'var(--primary-dark)';
+            titleEl.textContent = '⏳ Consultando Gemini...';
+            textEl.textContent = 'Aguarde alguns segundos...';
+
+            const mergedSheets = mergePendingAiSpreadsheets();
+            const draftSettings = collectAiPayloadFromForm(mergedSheets);
+
+            try {
+                const res = await fetch('/api/ai/test', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-Auth-Token': authToken
+                    },
+                    body: JSON.stringify({
+                        message: msg,
+                        senderName: senderName,
+                        draftSettings: draftSettings
+                    })
+                });
+                const data = await res.json();
+                if (data.success) {
+                    titleEl.style.color = 'var(--primary-dark)';
+                    titleEl.textContent = '✨ Resposta da IA:';
+                    textEl.textContent = data.reply || '';
+                } else {
+                    titleEl.style.color = '#B91C1C';
+                    titleEl.textContent = '⚠️ Erro ao testar IA:';
+                    textEl.textContent = data.error || 'Falha desconhecida.';
+                }
+            } catch (e) {
+                titleEl.style.color = '#B91C1C';
+                titleEl.textContent = '⚠️ Falha de comunicação:';
+                textEl.textContent = 'Não foi possível conectar ao servidor do aplicativo.';
+            } finally {
+                if (btn) btn.disabled = false;
             }
         }
 

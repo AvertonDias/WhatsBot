@@ -63,6 +63,32 @@ class AiKnowledgeAndNameTest {
     }
 
     @Test
+    fun buildKnowledgeContextForAi_parsesMultilineQuotedCellsFromGoogleSheets() = runBlocking {
+        val multilineCsv = """
+            "Quando alguem pedir o link da reuniao","Quando pedir o PIN"
+            "Este é o link do Zoom
+
+            Quinta-feira 19:30
+            Sábado 19:00","Olá #Primeiro_Nome!
+
+            ID da congregação: #Congregacao_ID"
+        """.trimIndent()
+
+        val status = SpreadsheetLookupService.inspectKnowledgeSpreadsheets(listOf(multilineCsv)).first()
+        assertTrue(status.success)
+        assertEquals(1, status.rowCount)
+        assertEquals(2, status.headers.size)
+
+        val context = SpreadsheetLookupService.buildKnowledgeContextForAi(
+            urls = listOf(multilineCsv),
+            messageText = "Qual o link do zoom?",
+            senderName = "Maria"
+        )
+        assertTrue(context.contains("Quinta-feira 19:30"))
+        assertTrue(context.contains("Sábado 19:00"))
+    }
+
+    @Test
     fun defaultSystemPrompt_forbidsCallingPeopleCliente() {
         val prompt = AiAssistantSettings.DEFAULT_SYSTEM_PROMPT.lowercase()
         assertTrue(prompt.contains("nunca chame a pessoa de \"cliente\""))
