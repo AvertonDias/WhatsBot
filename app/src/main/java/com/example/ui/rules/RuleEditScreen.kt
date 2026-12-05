@@ -23,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
@@ -157,7 +158,9 @@ fun RuleEditScreen(
     var endTime by remember { mutableStateOf("18:00") }
     var selectedVariableCategory by remember { mutableStateOf("Todas") }
     var showMatchTypeModal by remember { mutableStateOf(false) }
+    var showAiAssistDialog by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    val aiAssistState by viewModel.aiAssistState.collectAsStateWithLifecycle()
 
     val insertVariableAtCursor: (String) -> Unit = { tag ->
         val currentVal = responseTextFieldValue
@@ -531,32 +534,29 @@ fun RuleEditScreen(
                         fontSize = 14.sp
                     )
                     Text(
-                        text = "Escolha se o bot deve responder com texto direto ou apresentar um menu interativo com opções.",
+                        text = "Escolha se o bot responde com texto fixo, menu interativo, fluxo de código ou com IA ao ativar o gatilho:",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         FilterChip(
                             selected = responseType == "TEXT",
                             onClick = { responseType = "TEXT" },
                             label = { Text("💬 Texto", fontSize = 11.sp) },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("response_type_text")
+                            modifier = Modifier.testTag("response_type_text")
                         )
                         FilterChip(
                             selected = responseType == "MENU",
                             onClick = { responseType = "MENU" },
                             label = { Text("📋 Menu", fontSize = 11.sp) },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("response_type_menu")
+                            modifier = Modifier.testTag("response_type_menu")
                         )
                         FilterChip(
                             selected = responseType == "FLOW",
@@ -570,9 +570,13 @@ fun RuleEditScreen(
                                 }
                             },
                             label = { Text("🔑 Entrar NW", fontSize = 11.sp) },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("response_type_flow")
+                            modifier = Modifier.testTag("response_type_flow")
+                        )
+                        FilterChip(
+                            selected = responseType == "AI",
+                            onClick = { responseType = "AI" },
+                            label = { Text("✨ IA (Gemini)", fontSize = 11.sp, fontWeight = FontWeight.SemiBold) },
+                            modifier = Modifier.testTag("response_type_ai")
                         )
                     }
 
@@ -622,15 +626,33 @@ fun RuleEditScreen(
                                 )
                             }
 
-                            TextButton(
-                                onClick = {
-                                    val tpl = com.example.domain.model.DefaultRulesTemplate.ENTRAR_NW_DEFAULT_TEMPLATE
-                                    responseText = tpl
-                                    responseTextFieldValue = TextFieldValue(text = tpl, selection = TextRange(tpl.length))
-                                },
-                                modifier = Modifier.testTag("restore_default_template_button")
-                            ) {
-                                Text("Restaurar Padrão", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(
+                                    onClick = {
+                                        viewModel.resetAiAssistState()
+                                        showAiAssistDialog = true
+                                    },
+                                    modifier = Modifier.testTag("ai_assist_flow_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.AutoAwesome,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("IA", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+
+                                TextButton(
+                                    onClick = {
+                                        val tpl = com.example.domain.model.DefaultRulesTemplate.ENTRAR_NW_DEFAULT_TEMPLATE
+                                        responseText = tpl
+                                        responseTextFieldValue = TextFieldValue(text = tpl, selection = TextRange(tpl.length))
+                                    },
+                                    modifier = Modifier.testTag("restore_default_template_button")
+                                ) {
+                                    Text("Restaurar Padrão", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
                             }
                         }
 
@@ -688,16 +710,47 @@ fun RuleEditScreen(
                     } else if (responseType == "TEXT") {
                         val insertVariable: (String) -> Unit = insertVariableAtCursor
 
-                        Text(
-                            text = "Resposta Automática",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp
-                        )
-                        Text(
-                            text = "Toque nos botões abaixo para inserir variáveis na mensagem:",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Resposta Automática",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp
+                                )
+                                Text(
+                                    text = "Toque nos botões abaixo para inserir variáveis na mensagem:",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            AssistChip(
+                                onClick = {
+                                    viewModel.resetAiAssistState()
+                                    showAiAssistDialog = true
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text = "Ajudar com IA",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                },
+                                modifier = Modifier.testTag("ai_assist_rule_button")
+                            )
+                        }
 
                         Spacer(modifier = Modifier.height(8.dp))
 
@@ -770,6 +823,83 @@ fun RuleEditScreen(
                                 .height(110.dp)
                                 .testTag("rule_response_input")
                         )
+                    } else if (responseType == "AI") {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text(
+                                    text = "✨ Resposta Dinâmica com IA (Apenas com Gatilho)",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "A IA (Gemini) só será acionada quando uma mensagem ativar os padrões/gatilhos desta regra. Escreva abaixo as instruções do que ela deve responder (opcional).",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    lineHeight = 16.sp
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Instruções da IA neste gatilho (opcional)",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            AssistChip(
+                                onClick = {
+                                    viewModel.resetAiAssistState()
+                                    showAiAssistDialog = true
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text = "Ajudar com IA",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                },
+                                modifier = Modifier.testTag("ai_assist_rule_prompt_button")
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        OutlinedTextField(
+                            value = responseTextFieldValue,
+                            onValueChange = {
+                                responseTextFieldValue = it
+                                responseText = it.text
+                                errorMessage = null
+                            },
+                            placeholder = {
+                                Text("Ex: Cumprimente #Primeiro_Nome pelo nome, explique nossos valores e pergunte como pode ajudar.")
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(130.dp)
+                                .testTag("rule_ai_instruction_input")
+                        )
                     } else {
                         // VISUAL TREE MENU BUILDER
                         Card(
@@ -810,6 +940,14 @@ fun RuleEditScreen(
                             }
                             responseType.equals("FLOW", ignoreCase = true) -> {
                                 responseText.ifBlank { com.example.domain.model.DefaultRulesTemplate.ENTRAR_NW_DEFAULT_TEMPLATE }
+                            }
+                            responseType.equals("AI", ignoreCase = true) -> {
+                                val hint = responseText.trim()
+                                if (hint.isNotBlank()) {
+                                    "✨ A IA responderá dinamicamente ao gatilho seguindo estas instruções:\n\"$hint\""
+                                } else {
+                                    "✨ A IA responderá dinamicamente ao gatilho usando suas instruções gerais e contexto da conversa."
+                                }
                             }
                             else -> {
                                 responseText.ifBlank { "Digite uma mensagem de resposta..." }
@@ -1436,7 +1574,7 @@ fun RuleEditScreen(
                             errorMessage = "Por favor, adicione ao menos uma opção ao menu."
                             return@Button
                         }
-                    } else {
+                    } else if (responseType != "AI") {
                         if (responseText.isBlank() && !connectToSpreadsheet) {
                             errorMessage = "Por favor, insira o texto de resposta."
                             return@Button
@@ -1537,6 +1675,38 @@ fun RuleEditScreen(
             }
 
             Spacer(modifier = Modifier.height(24.dp))
+        }
+
+        if (showAiAssistDialog) {
+            com.example.ui.components.AiRuleAssistDialog(
+                ruleName = name,
+                currentResponseText = responseText,
+                patterns = patterns,
+                aiState = aiAssistState,
+                onGenerate = { action, instruction ->
+                    viewModel.assistRuleReply(
+                        action = action,
+                        userInstruction = instruction,
+                        currentResponseText = responseText,
+                        ruleName = name,
+                        patterns = patterns
+                    )
+                },
+                onApplyText = { generated ->
+                    responseText = generated
+                    responseTextFieldValue = TextFieldValue(
+                        text = generated,
+                        selection = TextRange(generated.length)
+                    )
+                    errorMessage = null
+                    showAiAssistDialog = false
+                    viewModel.resetAiAssistState()
+                },
+                onDismiss = {
+                    showAiAssistDialog = false
+                    viewModel.resetAiAssistState()
+                }
+            )
         }
     }
 }

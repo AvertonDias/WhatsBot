@@ -4,8 +4,16 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.WhatsBotApp
+import com.example.domain.ai.AiAssistantSettings
+import com.example.domain.ai.AiTone
+import com.example.domain.ai.AiUiState
+import com.example.domain.spreadsheet.KnowledgeSpreadsheetStatus
+import com.example.domain.spreadsheet.SpreadsheetLookupService
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -46,10 +54,106 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     val inactivitySettings: StateFlow<com.example.domain.model.InactivitySettings> = settingsRepository.inactivitySettings
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), com.example.domain.model.InactivitySettings())
 
+    val aiAssistantSettings: StateFlow<AiAssistantSettings> = settingsRepository.aiAssistantSettings
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AiAssistantSettings())
+
+    private val _aiTestState = MutableStateFlow<AiUiState>(AiUiState.Idle)
+    val aiTestState: StateFlow<AiUiState> = _aiTestState.asStateFlow()
+    private var aiTestJob: Job? = null
+
+    private val _spreadsheetStatuses = MutableStateFlow<Map<String, KnowledgeSpreadsheetStatus>>(emptyMap())
+    val spreadsheetStatuses: StateFlow<Map<String, KnowledgeSpreadsheetStatus>> = _spreadsheetStatuses.asStateFlow()
+
+    private val _isVerifyingSpreadsheets = MutableStateFlow(false)
+    val isVerifyingSpreadsheets: StateFlow<Boolean> = _isVerifyingSpreadsheets.asStateFlow()
+
     val batteryStatus: StateFlow<com.example.automation.BatteryStatusInfo> = app.batteryTuyaManager.currentBatteryStatus
 
     val currentUser: StateFlow<com.example.domain.auth.AuthUser?> = app.authRepository.currentUser
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    fun setAiAutoReplyOnNoMatch(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.setAiAutoReplyOnNoMatch(enabled)
+        }
+    }
+
+    fun saveAiAssistantSettings(
+        aiTriggersEnabled: Boolean,
+        enhanceTextRulesWithAi: Boolean,
+        autoReplyOnNoMatch: Boolean,
+        includeRulesContext: Boolean,
+        replyInGroups: Boolean,
+        tone: AiTone,
+        systemPrompt: String,
+        addAiSignature: Boolean,
+        knowledgeSpreadsheetUrls: List<String> = emptyList()
+    ) {
+        viewModelScope.launch {
+            settingsRepository.updateAiAssistantSettings(
+                AiAssistantSettings(
+                    aiTriggersEnabled = aiTriggersEnabled,
+                    enhanceTextRulesWithAi = enhanceTextRulesWithAi,
+                    autoReplyOnNoMatch = autoReplyOnNoMatch,
+                    includeRulesContext = includeRulesContext,
+                    replyInGroups = replyInGroups,
+                    tone = tone,
+                    systemPrompt = systemPrompt.ifBlank { AiAssistantSettings.DEFAULT_SYSTEM_PROMPT },
+                    addAiSignature = addAiSignature,
+                    knowledgeSpreadsheetUrls = knowledgeSpreadsheetUrls
+                        .map { it.trim() }
+                        .filter { it.isNotBlank() }
+                        .distinct()
+                )
+            )
+        }
+    }
+
+    fun verifyAiKnowledgeSpreadsheets(urls: List<String>) {
+        val clean = urls.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (clean.isEmpty()) {
+            _spreadsheetStatuses.value = emptyMap()
+            return
+        }
+        viewModelScope.launch {
+            _isVerifyingSpreadsheets.value = true
+            try {
+                val results = SpreadsheetLookupService.inspectKnowledgeSpreadsheets(clean)
+                _spreadsheetStatuses.value = results.associateBy { it.urlOrSource }
+            } finally {
+                _isVerifyingSpreadsheets.value = false
+            }
+        }
+    }
+
+    fun testAiReply(
+        sampleMessage: String,
+        draftSettings: AiAssistantSettings,
+        sampleSenderName: String = "Maria Silva"
+    ) {
+        val trimmed = sampleMessage.trim()
+        if (trimmed.isBlank()) {
+            _aiTestState.value = AiUiState.Error("Digite uma mensagem de exemplo para testar a IA.")
+            return
+        }
+        aiTestJob?.cancel()
+        aiTestJob = viewModelScope.launch {
+            val rules = ruleRepository.getEnabledRulesSync()
+            app.aiReplyService.streamTestReply(
+                sampleIncomingText = trimmed,
+                settings = draftSettings,
+                activeRules = rules,
+                sampleSenderName = sampleSenderName
+            ).collect { state ->
+                _aiTestState.value = state
+            }
+        }
+    }
+
+    fun resetAiTestState() {
+        aiTestJob?.cancel()
+        _aiTestState.value = AiUiState.Idle
+    }
 
     suspend fun syncBackupToCloud(): com.example.data.repository.SyncResult {
         return app.firestoreSyncRepository.backupToCloud()

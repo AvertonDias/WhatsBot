@@ -1,31 +1,44 @@
 package com.example.data.repository
 
 import android.content.Context
+import android.util.Log
+import android.util.Patterns
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.NoCredentialException
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.R
 import com.example.domain.auth.AuthResult
 import com.example.domain.auth.AuthUser
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthException
+import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.UserProfileChangeRequest
+import com.google.firebase.auth.auth
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
-import java.security.MessageDigest
-import java.util.UUID
+import kotlinx.coroutines.withContext
 
+private const val TAG = "Auth"
 private val Context.authDataStore: DataStore<Preferences> by preferencesDataStore(name = "whatsbot_auth")
 
 class AuthRepository(private val context: Context) {
@@ -41,83 +54,61 @@ class AuthRepository(private val context: Context) {
 
     private val firebaseAuth: FirebaseAuth? by lazy {
         try {
-            FirebaseAuth.getInstance()
+            Firebase.auth
         } catch (e: Exception) {
+            Log.e(TAG, "Failed to initialize FirebaseAuth", e)
             null
         }
     }
 
-    val currentUser: Flow<AuthUser?> = context.authDataStore.data.map { prefs ->
-        val uid = prefs[PreferencesKeys.USER_UID]
-        if (uid.isNullOrBlank()) {
-            // Check Firebase current user if available
-            firebaseAuth?.currentUser?.let { fbUser ->
-                AuthUser(
-                    uid = fbUser.uid,
-                    email = fbUser.email,
-                    displayName = fbUser.displayName,
-                    photoUrl = fbUser.photoUrl?.toString(),
-                    isEmailVerified = fbUser.isEmailVerified,
-                    provider = if (fbUser.providerData.any { it.providerId == "google.com" }) "google" else "email"
-                )
-            }
-        } else {
-            AuthUser(
-                uid = uid,
-                email = prefs[PreferencesKeys.USER_EMAIL],
-                displayName = prefs[PreferencesKeys.USER_NAME],
-                photoUrl = prefs[PreferencesKeys.USER_PHOTO],
-                isEmailVerified = true,
-                provider = prefs[PreferencesKeys.USER_PROVIDER] ?: "email"
-            )
+    val currentUser: Flow<AuthUser?> = callbackFlow {
+        val auth = firebaseAuth
+        if (auth == null) {
+            trySend(null)
+            awaitClose { }
+            return@callbackFlow
         }
+
+        val listener = FirebaseAuth.AuthStateListener { fbAuth ->
+            trySend(fbAuth.currentUser?.toAuthUser())
+        }
+        trySend(auth.currentUser?.toAuthUser())
+        auth.addAuthStateListener(listener)
+        awaitClose { auth.removeAuthStateListener(listener) }
     }
 
     val isLoggedIn: Flow<Boolean> = currentUser.map { it != null }
 
     suspend fun saveLocalSession(user: AuthUser) {
-        context.authDataStore.edit { prefs ->
-            prefs[PreferencesKeys.USER_UID] = user.uid
-            prefs[PreferencesKeys.USER_EMAIL] = user.email ?: ""
-            prefs[PreferencesKeys.USER_NAME] = user.displayName ?: ""
-            prefs[PreferencesKeys.USER_PHOTO] = user.photoUrl ?: ""
-            prefs[PreferencesKeys.USER_PROVIDER] = user.provider
-            prefs[PreferencesKeys.IS_LOGGED_IN] = true
+        try {
+            context.authDataStore.edit { prefs ->
+                prefs[PreferencesKeys.USER_UID] = user.uid
+                prefs[PreferencesKeys.USER_EMAIL] = user.email ?: ""
+                prefs[PreferencesKeys.USER_NAME] = user.displayName ?: ""
+                prefs[PreferencesKeys.USER_PHOTO] = user.photoUrl ?: ""
+                prefs[PreferencesKeys.USER_PROVIDER] = user.provider
+                prefs[PreferencesKeys.IS_LOGGED_IN] = true
+            }
+        } catch (_: Exception) {
         }
     }
 
     suspend fun clearLocalSession() {
-        context.authDataStore.edit { prefs ->
-            prefs.clear()
+        try {
+            context.authDataStore.edit { prefs ->
+                prefs.clear()
+            }
+        } catch (_: Exception) {
         }
     }
 
     suspend fun getCurrentUser(): AuthUser? {
-        var user: AuthUser? = null
-        try {
-            currentUser.collect {
-                user = it
-                throw kotlinx.coroutines.CancellationException()
-            }
-        } catch (_: kotlinx.coroutines.CancellationException) {
-            // Expected break after 1st element
-        } catch (_: Exception) {
-            // Ignore
-        }
-        return user ?: firebaseAuth?.currentUser?.let { fbUser ->
-            AuthUser(
-                uid = fbUser.uid,
-                email = fbUser.email,
-                displayName = fbUser.displayName,
-                photoUrl = fbUser.photoUrl?.toString(),
-                isEmailVerified = fbUser.isEmailVerified,
-                provider = if (fbUser.providerData.any { it.providerId == "google.com" }) "google" else "email"
-            )
-        }
+        return firebaseAuth?.currentUser?.toAuthUser()
     }
 
     fun signUpWithEmail(email: String, pass: String, name: String): Flow<AuthResult> = flow {
-        if (email.isBlank() || !email.contains("@")) {
+        val trimmedEmail = email.trim()
+        if (trimmedEmail.isBlank() || !Patterns.EMAIL_ADDRESS.matcher(trimmedEmail).matches()) {
             emit(AuthResult.Error("Informe um e-mail válido."))
             return@flow
         }
@@ -128,50 +119,39 @@ class AuthRepository(private val context: Context) {
 
         try {
             val auth = firebaseAuth
-            if (auth != null) {
-                val result = auth.createUserWithEmailAndPassword(email.trim(), pass).await()
-                val user = result.user
-                if (user != null) {
-                    if (name.isNotBlank()) {
-                        val profileUpdates = UserProfileChangeRequest.Builder()
-                            .setDisplayName(name.trim())
-                            .build()
-                        user.updateProfile(profileUpdates).await()
-                    }
-                    val authUser = AuthUser(
-                        uid = user.uid,
-                        email = user.email,
-                        displayName = name.ifBlank { user.displayName ?: email.substringBefore("@") },
-                        photoUrl = user.photoUrl?.toString(),
-                        isEmailVerified = user.isEmailVerified,
-                        provider = "email"
-                    )
-                    saveLocalSession(authUser)
-                    emit(AuthResult.Success(authUser, "Cadastro realizado com sucesso!"))
-                    return@flow
-                }
+            if (auth == null) {
+                emit(AuthResult.Error("Firebase Auth não inicializado."))
+                return@flow
             }
-
-            // Local fallback if Firebase is not linked
-            val mockUid = UUID.nameUUIDFromBytes(email.toByteArray()).toString()
-            val authUser = AuthUser(
-                uid = mockUid,
-                email = email.trim(),
-                displayName = name.ifBlank { email.substringBefore("@") },
-                photoUrl = null,
-                isEmailVerified = true,
-                provider = "email"
-            )
-            saveLocalSession(authUser)
-            emit(AuthResult.Success(authUser, "Cadastro local concluído com sucesso!"))
+            val result = auth.createUserWithEmailAndPassword(trimmedEmail, pass).await()
+            val user = result.user
+            if (user != null) {
+                if (name.isNotBlank()) {
+                    val profileUpdates = UserProfileChangeRequest.Builder()
+                        .setDisplayName(name.trim())
+                        .build()
+                    user.updateProfile(profileUpdates).await()
+                }
+                val authUser = user.toAuthUser(
+                    fallbackEmail = trimmedEmail,
+                    fallbackName = name.trim().ifBlank { trimmedEmail.substringBefore("@") }
+                )
+                saveLocalSession(authUser)
+                emit(AuthResult.Success(authUser, "Cadastro realizado com sucesso!"))
+            } else {
+                emit(AuthResult.Error("Não foi possível criar a conta."))
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            val msg = parseFirebaseError(e)
-            emit(AuthResult.Error(msg))
+            Log.e(TAG, "Email sign-up failed", e)
+            emit(AuthResult.Error(parseFirebaseError(e)))
         }
     }
 
     fun signInWithEmail(email: String, pass: String): Flow<AuthResult> = flow {
-        if (email.isBlank() || !email.contains("@")) {
+        val trimmedEmail = email.trim()
+        if (trimmedEmail.isBlank() || !Patterns.EMAIL_ADDRESS.matcher(trimmedEmail).matches()) {
             emit(AuthResult.Error("Informe um e-mail válido."))
             return@flow
         }
@@ -182,65 +162,96 @@ class AuthRepository(private val context: Context) {
 
         try {
             val auth = firebaseAuth
-            if (auth != null) {
-                val result = auth.signInWithEmailAndPassword(email.trim(), pass).await()
-                val user = result.user
-                if (user != null) {
-                    val authUser = AuthUser(
-                        uid = user.uid,
-                        email = user.email,
-                        displayName = user.displayName ?: user.email?.substringBefore("@"),
-                        photoUrl = user.photoUrl?.toString(),
-                        isEmailVerified = user.isEmailVerified,
-                        provider = "email"
-                    )
-                    saveLocalSession(authUser)
-                    emit(AuthResult.Success(authUser, "Login realizado com sucesso!"))
-                    return@flow
-                }
+            if (auth == null) {
+                emit(AuthResult.Error("Firebase Auth não inicializado."))
+                return@flow
             }
-
-            // Local fallback
-            val mockUid = UUID.nameUUIDFromBytes(email.toByteArray()).toString()
-            val authUser = AuthUser(
-                uid = mockUid,
-                email = email.trim(),
-                displayName = email.substringBefore("@"),
-                photoUrl = null,
-                isEmailVerified = true,
-                provider = "email"
-            )
-            saveLocalSession(authUser)
-            emit(AuthResult.Success(authUser, "Login local concluído!"))
+            val result = auth.signInWithEmailAndPassword(trimmedEmail, pass).await()
+            val user = result.user
+            if (user != null) {
+                val authUser = user.toAuthUser(fallbackEmail = trimmedEmail)
+                saveLocalSession(authUser)
+                emit(AuthResult.Success(authUser, "Login realizado com sucesso!"))
+            } else {
+                emit(AuthResult.Error("Não foi possível entrar na conta."))
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            val msg = parseFirebaseError(e)
-            emit(AuthResult.Error(msg))
+            Log.e(TAG, "Email sign-in failed", e)
+            emit(AuthResult.Error(parseFirebaseError(e)))
         }
     }
 
-    fun signInWithGoogle(activityContext: Context, webClientId: String = ""): Flow<AuthResult> = flow {
-        try {
+    suspend fun attemptSilentSignIn(activityContext: Context): Boolean {
+        val auth = firebaseAuth ?: return false
+        if (auth.currentUser != null) return true
+
+        val clientId = try {
+            activityContext.getString(R.string.default_web_client_id)
+        } catch (e: Exception) {
+            Log.w(TAG, "default_web_client_id missing for silent sign-in", e)
+            return false
+        }
+
+        return try {
             val credentialManager = CredentialManager.create(activityContext)
-            val rawNonce = UUID.randomUUID().toString()
-            val bytes = rawNonce.toByteArray()
-            val md = MessageDigest.getInstance("SHA-256")
-            val digest = md.digest(bytes)
-            val hashedNonce = digest.fold("") { str, it -> str + "%02x".format(it) }
-
-            // Google ID Option
-            val googleIdOptionBuilder = GetGoogleIdOption.Builder()
-                .setFilterByAuthorizedAccounts(false)
-                .setAutoSelectEnabled(false)
-                .setNonce(hashedNonce)
-
-            // Use Web Client ID from the Firebase project google-services.json
-            val effectiveClientId = webClientId.ifBlank {
-                "809261572838-8opucqs8ip8m6i4pkhml1dh57ubb9sn9.apps.googleusercontent.com"
-            }
-            googleIdOptionBuilder.setServerClientId(effectiveClientId)
-
+            val googleIdOption = GetGoogleIdOption.Builder()
+                .setFilterByAuthorizedAccounts(true)
+                .setServerClientId(clientId)
+                .setAutoSelectEnabled(true)
+                .build()
             val request = GetCredentialRequest.Builder()
-                .addCredentialOption(googleIdOptionBuilder.build())
+                .addCredentialOption(googleIdOption)
+                .build()
+
+            val result = credentialManager.getCredential(
+                request = request,
+                context = activityContext
+            )
+            val credential = result.credential
+            if (credential is CustomCredential &&
+                credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+            ) {
+                val idToken = GoogleIdTokenCredential.createFrom(credential.data).idToken
+                auth.signInWithCredential(GoogleAuthProvider.getCredential(idToken, null)).await()
+                auth.currentUser?.let { saveLocalSession(it.toAuthUser()) }
+                auth.currentUser != null
+            } else {
+                false
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.d(TAG, "Silent auto sign-in skipped: ${e.message}")
+            false
+        }
+    }
+
+    fun signInWithGoogle(activityContext: Context): Flow<AuthResult> = callbackFlow {
+        try {
+            val auth = firebaseAuth
+            if (auth == null) {
+                trySend(AuthResult.Error("Firebase Auth não inicializado."))
+                close()
+                awaitClose { }
+                return@callbackFlow
+            }
+
+            val clientId = try {
+                activityContext.getString(R.string.default_web_client_id)
+            } catch (e: Exception) {
+                Log.e(TAG, "Google Sign-In configuration missing: default_web_client_id not found", e)
+                trySend(AuthResult.Error("Configuração do Google Sign-In ausente (default_web_client_id)."))
+                close()
+                awaitClose { }
+                return@callbackFlow
+            }
+
+            val credentialManager = CredentialManager.create(activityContext)
+            val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
+            val request = GetCredentialRequest.Builder()
+                .addCredentialOption(signInOption)
                 .build()
 
             val result = credentialManager.getCredential(
@@ -249,107 +260,146 @@ class AuthRepository(private val context: Context) {
             )
 
             val credential = result.credential
-            if (credential is CustomCredential && credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
+            if (credential is CustomCredential &&
+                credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+            ) {
                 val googleIdTokenCredential = GoogleIdTokenCredential.createFrom(credential.data)
-                val idToken = googleIdTokenCredential.idToken
-
-                val auth = firebaseAuth
-                if (auth != null) {
-                    val firebaseCred = GoogleAuthProvider.getCredential(idToken, null)
-                    val authResult = auth.signInWithCredential(firebaseCred).await()
-                    val user = authResult.user
-                    if (user != null) {
-                        val authUser = AuthUser(
-                            uid = user.uid,
-                            email = user.email ?: googleIdTokenCredential.id,
-                            displayName = user.displayName ?: googleIdTokenCredential.displayName,
-                            photoUrl = user.photoUrl?.toString() ?: googleIdTokenCredential.profilePictureUri?.toString(),
-                            isEmailVerified = true,
-                            provider = "google"
-                        )
-                        saveLocalSession(authUser)
-                        emit(AuthResult.Success(authUser, "Conectado com o Google!"))
-                        return@flow
-                    }
+                val firebaseCred = GoogleAuthProvider.getCredential(googleIdTokenCredential.idToken, null)
+                val authResult = auth.signInWithCredential(firebaseCred).await()
+                val user = authResult.user
+                if (user != null) {
+                    val authUser = user.toAuthUser(
+                        fallbackEmail = googleIdTokenCredential.id,
+                        fallbackName = googleIdTokenCredential.displayName,
+                        fallbackPhoto = googleIdTokenCredential.profilePictureUri?.toString()
+                    )
+                    saveLocalSession(authUser)
+                    trySend(AuthResult.Success(authUser, "Conectado com o Google!"))
+                } else {
+                    trySend(AuthResult.Error("Não foi possível concluir o login com o Google."))
                 }
-
-                // If Firebase auth is offline, parse directly from Google Token Credential
-                val authUser = AuthUser(
-                    uid = UUID.nameUUIDFromBytes(googleIdTokenCredential.id.toByteArray()).toString(),
-                    email = googleIdTokenCredential.id,
-                    displayName = googleIdTokenCredential.displayName ?: googleIdTokenCredential.givenName ?: "Usuário Google",
-                    photoUrl = googleIdTokenCredential.profilePictureUri?.toString(),
-                    isEmailVerified = true,
-                    provider = "google"
+            } else {
+                trySend(AuthResult.Error("Credencial do Google não suportada."))
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: GetCredentialCancellationException) {
+            Log.w(TAG, "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
+            trySend(AuthResult.Cancelled)
+        } catch (e: NoCredentialException) {
+            Log.w(TAG, "No Google credentials available on device: ${e.message}", e)
+            trySend(
+                AuthResult.Error(
+                    "Nenhuma conta Google encontrada neste dispositivo/emulador. Adicione uma conta no Android ou use E-mail e Senha."
                 )
-                saveLocalSession(authUser)
-                emit(AuthResult.Success(authUser, "Conectado via Google com sucesso!"))
-            } else {
-                emit(AuthResult.Error("Credencial do Google não suportada."))
-            }
+            )
         } catch (e: Exception) {
-            val msg = e.message ?: "Cancelado ou erro ao conectar com o Google."
-            if (msg.contains("No credentials available", ignoreCase = true)) {
-                emit(AuthResult.Error("Nenhuma conta Google encontrada neste dispositivo/emulador. Adicione uma conta no Android ou use E-mail e Senha."))
-            } else if (msg.contains("Cancellation", ignoreCase = true) || msg.contains("16:", ignoreCase = true)) {
-                emit(AuthResult.Error("Login cancelado pelo usuário."))
-            } else {
-                emit(AuthResult.Error("Falha no login com Google: $msg"))
-            }
+            Log.e(TAG, "Google Sign-In failed", e)
+            trySend(AuthResult.Error(parseFirebaseError(e)))
         }
+        close()
+        awaitClose { }
     }
 
     fun sendPasswordResetEmail(email: String): Flow<AuthResult> = flow {
-        if (email.isBlank() || !email.contains("@")) {
+        val trimmedEmail = email.trim()
+        if (trimmedEmail.isBlank() || !Patterns.EMAIL_ADDRESS.matcher(trimmedEmail).matches()) {
             emit(AuthResult.Error("Informe um e-mail válido para redefinição."))
             return@flow
         }
 
         try {
             val auth = firebaseAuth
-            if (auth != null) {
-                auth.sendPasswordResetEmail(email.trim()).await()
-                emit(AuthResult.Success(
-                    AuthUser(uid = "", email = email),
-                    "Link de recuperação enviado para $email!"
-                ))
-            } else {
-                emit(AuthResult.Success(
-                    AuthUser(uid = "", email = email),
-                    "Solicitação de redefinição registrada para $email!"
-                ))
+            if (auth == null) {
+                emit(AuthResult.Error("Firebase Auth não inicializado."))
+                return@flow
             }
+            auth.sendPasswordResetEmail(trimmedEmail).await()
+            emit(
+                AuthResult.Success(
+                    AuthUser(uid = "", email = trimmedEmail),
+                    "Link de recuperação enviado para $trimmedEmail!"
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             emit(AuthResult.Error(parseFirebaseError(e)))
         }
     }
 
     suspend fun signOut() {
-        try {
-            firebaseAuth?.signOut()
-        } catch (_: Exception) {}
+        withContext(NonCancellable) {
+            try {
+                val credentialManager = CredentialManager.create(context)
+                credentialManager.clearCredentialState(ClearCredentialStateRequest())
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to clear credential state: ${e.message}")
+            } finally {
+                try {
+                    firebaseAuth?.signOut()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Firebase signOut failed: ${e.message}")
+                }
+                clearLocalSession()
+            }
+        }
+    }
 
-        try {
-            val credentialManager = CredentialManager.create(context)
-            credentialManager.clearCredentialState(ClearCredentialStateRequest())
-        } catch (_: Exception) {}
-
-        clearLocalSession()
+    private fun FirebaseUser.toAuthUser(
+        fallbackEmail: String? = null,
+        fallbackName: String? = null,
+        fallbackPhoto: String? = null
+    ): AuthUser {
+        val effectiveEmail = email ?: fallbackEmail
+        return AuthUser(
+            uid = uid,
+            email = effectiveEmail,
+            displayName = displayName ?: fallbackName ?: effectiveEmail?.substringBefore("@"),
+            photoUrl = photoUrl?.toString() ?: fallbackPhoto,
+            isEmailVerified = isEmailVerified,
+            provider = if (providerData.any { it.providerId == "google.com" }) "google" else "email"
+        )
     }
 
     private fun parseFirebaseError(e: Exception): String {
-        val msg = e.message ?: ""
+        val errorCode = (e as? FirebaseAuthException)?.errorCode.orEmpty()
+        val msg = e.localizedMessage ?: e.message ?: ""
         return when {
-            msg.contains("The email address is already in use", ignoreCase = true) ->
+            errorCode == "ERROR_EMAIL_ALREADY_IN_USE" ||
+                msg.contains("The email address is already in use", ignoreCase = true) ->
                 "Este e-mail já está cadastrado. Faça login ou recupere sua senha."
-            msg.contains("The email address is badly formatted", ignoreCase = true) ->
+
+            errorCode == "ERROR_INVALID_EMAIL" ||
+                msg.contains("The email address is badly formatted", ignoreCase = true) ->
                 "O formato do e-mail é inválido."
-            msg.contains("There is no user record", ignoreCase = true) || msg.contains("INVALID_LOGIN_CREDENTIALS", ignoreCase = true) ->
-                "E-mail ou senha incorretos."
-            msg.contains("Password should be at least", ignoreCase = true) ->
+
+            errorCode == "ERROR_OPERATION_NOT_ALLOWED" ||
+                msg.contains("OPERATION_NOT_ALLOWED", ignoreCase = true) ||
+                msg.contains("CONFIGURATION_NOT_FOUND", ignoreCase = true) ->
+                "O login por e-mail e senha ainda não está ativado no Console do Firebase (Authentication > Sign-in method)."
+
+            errorCode == "ERROR_INVALID_CREDENTIAL" ||
+                errorCode == "ERROR_WRONG_PASSWORD" ||
+                errorCode == "ERROR_USER_NOT_FOUND" ||
+                msg.contains("supplied auth credential is incorrect", ignoreCase = true) ||
+                msg.contains("malformed or has expired", ignoreCase = true) ||
+                msg.contains("There is no user record", ignoreCase = true) ||
+                msg.contains("INVALID_LOGIN_CREDENTIALS", ignoreCase = true) ||
+                msg.contains("password is invalid", ignoreCase = true) ->
+                "E-mail ou senha incorretos. Se ainda não possui conta, use a aba Cadastrar."
+
+            errorCode == "ERROR_WEAK_PASSWORD" ||
+                msg.contains("Password should be at least", ignoreCase = true) ->
                 "A senha deve conter no mínimo 6 caracteres."
+
+            errorCode == "ERROR_TOO_MANY_REQUESTS" ||
+                msg.contains("blocked all requests", ignoreCase = true) ->
+                "Muitas tentativas seguidas. Aguarde alguns instantes e tente novamente."
+
             msg.contains("network error", ignoreCase = true) ->
                 "Falha de conexão com o servidor. Verifique sua internet."
+
             else -> msg.ifBlank { "Ocorreu um erro na autenticação." }
         }
     }

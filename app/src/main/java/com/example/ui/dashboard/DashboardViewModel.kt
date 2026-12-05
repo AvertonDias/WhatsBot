@@ -39,6 +39,10 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     val currentUser: StateFlow<com.example.domain.auth.AuthUser?> = app.authRepository.currentUser
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
+    val aiAssistantSettings: StateFlow<com.example.domain.ai.AiAssistantSettings> =
+        settingsRepository.aiAssistantSettings
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), com.example.domain.ai.AiAssistantSettings())
+
     private val _isPermissionGranted = MutableStateFlow(false)
     val isPermissionGranted = _isPermissionGranted.asStateFlow()
 
@@ -53,6 +57,12 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun toggleAutomation(enabled: Boolean) {
         viewModelScope.launch {
             settingsRepository.setAutomationEnabled(enabled)
+        }
+    }
+
+    fun toggleAiAssistant(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.setAiTriggersEnabled(enabled)
         }
     }
 }

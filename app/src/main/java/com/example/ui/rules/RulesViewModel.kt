@@ -4,8 +4,11 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.WhatsBotApp
+import com.example.domain.ai.AiUiState
+import com.example.domain.ai.RuleAiAssistAction
 import com.example.domain.model.AutomationRule
 import com.example.domain.model.MatchType
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -221,6 +224,44 @@ class RulesViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _currentEditingRule = MutableStateFlow<AutomationRule?>(null)
     val currentEditingRule = _currentEditingRule.asStateFlow()
+
+    private val _aiAssistState = MutableStateFlow<AiUiState>(AiUiState.Idle)
+    val aiAssistState: StateFlow<AiUiState> = _aiAssistState.asStateFlow()
+    private var aiAssistJob: Job? = null
+
+    fun assistRuleReply(
+        action: RuleAiAssistAction,
+        userInstruction: String,
+        currentResponseText: String,
+        ruleName: String,
+        patterns: List<String>
+    ) {
+        if (action == RuleAiAssistAction.GENERATE && userInstruction.isBlank() && ruleName.isBlank() && patterns.isEmpty()) {
+            _aiAssistState.value = AiUiState.Error("Descreva o objetivo da resposta ou dê um nome para a regra antes de gerar.")
+            return
+        }
+        if (action != RuleAiAssistAction.GENERATE && currentResponseText.isBlank() && userInstruction.isBlank()) {
+            _aiAssistState.value = AiUiState.Error("Escreva um texto base na regra ou adicione uma instrução para a IA melhorar.")
+            return
+        }
+        aiAssistJob?.cancel()
+        aiAssistJob = viewModelScope.launch {
+            app.aiReplyService.streamRuleDraft(
+                action = action,
+                userInstruction = userInstruction,
+                currentResponseText = currentResponseText,
+                ruleName = ruleName,
+                patterns = patterns
+            ).collect { state ->
+                _aiAssistState.value = state
+            }
+        }
+    }
+
+    fun resetAiAssistState() {
+        aiAssistJob?.cancel()
+        _aiAssistState.value = AiUiState.Idle
+    }
 
     fun loadRuleForEdit(ruleId: Long) {
         viewModelScope.launch {

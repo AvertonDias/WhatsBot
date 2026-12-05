@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Forum
@@ -88,6 +89,7 @@ fun DashboardScreen(
     val isServiceConnected by viewModel.isServiceConnected.collectAsStateWithLifecycle()
     val isPermissionGranted by viewModel.isPermissionGranted.collectAsStateWithLifecycle()
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
+    val aiAssistantSettings by viewModel.aiAssistantSettings.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) {
         viewModel.refreshPermissionState()
@@ -302,6 +304,92 @@ fun DashboardScreen(
                         modifier = Modifier.testTag("manage_rules_button")
                     ) {
                         Text("REGRAS", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // AI Response Assistant Card
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("dashboard_ai_assistant_card"),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surface
+                )
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primaryContainer),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column {
+                                Text(
+                                    text = "IA nas Respostas (Gemini)",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = if (aiAssistantSettings.aiTriggersEnabled) {
+                                        if (aiAssistantSettings.autoReplyOnNoMatch) {
+                                            "Ativa (gatilhos e geral) · Tom ${aiAssistantSettings.tone.label}"
+                                        } else {
+                                            "Ativa apenas com gatilho · Tom ${aiAssistantSettings.tone.label}"
+                                        }
+                                    } else {
+                                        "Pausada para respostas automáticas"
+                                    },
+                                    fontSize = 12.sp,
+                                    color = if (aiAssistantSettings.aiTriggersEnabled)
+                                        StatusGreen
+                                    else
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        Switch(
+                            checked = aiAssistantSettings.aiTriggersEnabled,
+                            onCheckedChange = { viewModel.toggleAiAssistant(it) },
+                            modifier = Modifier.testTag("dashboard_ai_switch"),
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = StatusGreen
+                            )
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    OutlinedButton(
+                        onClick = onNavigateToSettings,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("CONFIGURAR INSTRUÇÕES DA IA", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }

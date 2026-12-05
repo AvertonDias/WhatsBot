@@ -114,6 +114,12 @@ fun SettingsScreen(
     val batteryStatus by viewModel.batteryStatus.collectAsStateWithLifecycle()
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val inactivitySettings by viewModel.inactivitySettings.collectAsStateWithLifecycle()
+    val aiAssistantSettings by viewModel.aiAssistantSettings.collectAsStateWithLifecycle()
+    val aiTestState by viewModel.aiTestState.collectAsStateWithLifecycle()
+    val spreadsheetStatuses by viewModel.spreadsheetStatuses.collectAsStateWithLifecycle()
+    val isVerifyingSpreadsheets by viewModel.isVerifyingSpreadsheets.collectAsStateWithLifecycle()
+    var showAiTestDialog by remember { mutableStateOf(false) }
+    var draftAiSettingsForTest by remember { mutableStateOf(aiAssistantSettings) }
 
     var showInactivityConfigDialog by remember { mutableStateOf(false) }
     var inactivityEnabled by remember(inactivitySettings.enabled) { mutableStateOf(inactivitySettings.enabled) }
@@ -427,7 +433,7 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.height(8.dp))
 
                     Text(
-                        text = "Conecte sua conta do WhatsApp por QR Code ou pelo número de telefone (Pairing Code). Transcreva áudios reais de clientes com a IA Gemini e envie respostas automáticas.",
+                        text = "Conecte sua conta do WhatsApp por QR Code ou pelo número de telefone (Pairing Code). Transcreva áudios reais de contatos com a IA Gemini e envie respostas automáticas.",
                         fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         lineHeight = 18.sp
@@ -509,6 +515,37 @@ fun SettingsScreen(
                     }
                 }
             }
+
+            // Section: Assistente IA para Respostas (Gemini)
+            AiAssistantSettingsCard(
+                settings = aiAssistantSettings,
+                spreadsheetStatuses = spreadsheetStatuses,
+                isVerifyingSpreadsheets = isVerifyingSpreadsheets,
+                onVerifySpreadsheets = { urls ->
+                    viewModel.verifyAiKnowledgeSpreadsheets(urls)
+                },
+                onSaveSettings = { triggersEnabled, enhanceText, autoReply, includeRules, replyGroups, tone, prompt, signature, spreadsheetUrls ->
+                    viewModel.saveAiAssistantSettings(
+                        aiTriggersEnabled = triggersEnabled,
+                        enhanceTextRulesWithAi = enhanceText,
+                        autoReplyOnNoMatch = autoReply,
+                        includeRulesContext = includeRules,
+                        replyInGroups = replyGroups,
+                        tone = tone,
+                        systemPrompt = prompt,
+                        addAiSignature = signature,
+                        knowledgeSpreadsheetUrls = spreadsheetUrls
+                    )
+                    scope.launch {
+                        snackbarHostState.showSnackbar("Configurações da IA salvas!")
+                    }
+                },
+                onOpenTestDialog = { draft ->
+                    draftAiSettingsForTest = draft
+                    viewModel.resetAiTestState()
+                    showAiTestDialog = true
+                }
+            )
 
             // Section 2: Transcrição e Processamento de Áudio (IA)
             Card(
@@ -685,7 +722,7 @@ fun SettingsScreen(
                                 fontSize = 15.sp
                             )
                             Text(
-                                text = "Lembrete quando o cliente parar de responder e encerramento automático.",
+                                text = "Lembrete quando a pessoa parar de responder e encerramento automático.",
                                 fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1878,6 +1915,19 @@ fun SettingsScreen(
                     TextButton(onClick = { showInactivityConfigDialog = false }) {
                         Text("CANCELAR")
                     }
+                }
+            )
+        }
+
+        if (showAiTestDialog) {
+            AiTestDialog(
+                aiTestState = aiTestState,
+                onRunTest = { sampleMsg, senderName ->
+                    viewModel.testAiReply(sampleMsg, draftAiSettingsForTest, senderName)
+                },
+                onDismiss = {
+                    showAiTestDialog = false
+                    viewModel.resetAiTestState()
                 }
             )
         }

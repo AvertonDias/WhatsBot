@@ -1,5 +1,7 @@
 package com.example.data.repository
 
+import android.content.Context
+import com.example.R
 import com.example.domain.auth.AuthUser
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
@@ -13,13 +15,15 @@ sealed class SyncResult {
 }
 
 class FirestoreSyncRepository(
+    private val context: Context,
     private val ruleRepository: RuleRepository,
     private val settingsRepository: SettingsRepository,
     private val authRepository: AuthRepository
 ) {
     private val firestore: FirebaseFirestore? by lazy {
         try {
-            FirebaseFirestore.getInstance()
+            val dbId = context.applicationContext.getString(R.string.firestore_database_id)
+            FirebaseFirestore.getInstance(dbId)
         } catch (_: Exception) {
             null
         }
@@ -72,6 +76,21 @@ class FirestoreSyncRepository(
                 "closeMessage" to inactivity.closeMessage
             )
             backupData["inactivitySettings"] = inactivityMap
+
+            // Backup AI Assistant Settings & Knowledge Spreadsheets
+            val aiSettings = settingsRepository.getAiAssistantSettingsSync()
+            val aiMap: Map<String, Any> = mapOf(
+                "aiTriggersEnabled" to aiSettings.aiTriggersEnabled,
+                "enhanceTextRulesWithAi" to aiSettings.enhanceTextRulesWithAi,
+                "autoReplyOnNoMatch" to aiSettings.autoReplyOnNoMatch,
+                "includeRulesContext" to aiSettings.includeRulesContext,
+                "replyInGroups" to aiSettings.replyInGroups,
+                "tone" to aiSettings.tone.name,
+                "systemPrompt" to aiSettings.systemPrompt,
+                "addAiSignature" to aiSettings.addAiSignature,
+                "knowledgeSpreadsheetUrls" to aiSettings.knowledgeSpreadsheetUrls
+            )
+            backupData["aiSettings"] = aiMap
 
             kotlinx.coroutines.withTimeout(15000L) {
                 db.collection("user_backups")
@@ -165,6 +184,40 @@ class FirestoreSyncRepository(
                     checkMessage = checkMsg,
                     closeTimeMinutes = closeTime,
                     closeMessage = closeMsg
+                )
+            }
+
+            // Restore AI Settings if present in cloud backup
+            @Suppress("UNCHECKED_CAST")
+            val aiMap = doc.get("aiSettings") as? Map<String, Any>
+            if (aiMap != null) {
+                val toneName = aiMap["tone"] as? String ?: com.example.domain.ai.AiTone.FRIENDLY.name
+                val tone = try {
+                    com.example.domain.ai.AiTone.valueOf(toneName)
+                } catch (_: Exception) {
+                    com.example.domain.ai.AiTone.FRIENDLY
+                }
+                @Suppress("UNCHECKED_CAST")
+                val sheets = (aiMap["knowledgeSpreadsheetUrls"] as? List<*>)
+                    ?.mapNotNull { it as? String }
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotBlank() }
+                    ?.distinct()
+                    ?: emptyList()
+
+                settingsRepository.updateAiAssistantSettings(
+                    com.example.domain.ai.AiAssistantSettings(
+                        aiTriggersEnabled = aiMap["aiTriggersEnabled"] as? Boolean ?: true,
+                        enhanceTextRulesWithAi = aiMap["enhanceTextRulesWithAi"] as? Boolean ?: false,
+                        autoReplyOnNoMatch = aiMap["autoReplyOnNoMatch"] as? Boolean ?: false,
+                        includeRulesContext = aiMap["includeRulesContext"] as? Boolean ?: true,
+                        replyInGroups = aiMap["replyInGroups"] as? Boolean ?: false,
+                        tone = tone,
+                        systemPrompt = (aiMap["systemPrompt"] as? String)?.ifBlank { null }
+                            ?: com.example.domain.ai.AiAssistantSettings.DEFAULT_SYSTEM_PROMPT,
+                        addAiSignature = aiMap["addAiSignature"] as? Boolean ?: false,
+                        knowledgeSpreadsheetUrls = sheets
+                    )
                 )
             }
 

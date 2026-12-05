@@ -27,5 +27,6 @@ data class AuthUser(
 
 sealed class AuthResult {
     data class Success(val user: AuthUser, val message: String? = null) : AuthResult()
+    data object Cancelled : AuthResult()
     data class Error(val message: String) : AuthResult()
 }

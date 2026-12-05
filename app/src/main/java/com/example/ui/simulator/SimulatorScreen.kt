@@ -40,6 +40,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Group
@@ -55,6 +56,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalTextStyle
@@ -107,6 +109,7 @@ fun SimulatorScreen(
     val isAudioPlaying by viewModel.isAudioPlaying.collectAsStateWithLifecycle()
     val audioPlaybackProgress by viewModel.audioPlaybackProgress.collectAsStateWithLifecycle()
     val liveRecognizedSpeech by viewModel.liveRecognizedSpeech.collectAsStateWithLifecycle()
+    val aiAssistantSettings by viewModel.aiAssistantSettings.collectAsStateWithLifecycle()
 
     if (!isChatActive) {
         SimulatorSetupScreen(
@@ -124,6 +127,8 @@ fun SimulatorScreen(
             isGroup = isGroup,
             chatMessages = chatMessages,
             isSimulating = isSimulating || isTranscribingAudio,
+            isAiFallbackEnabled = aiAssistantSettings.aiTriggersEnabled,
+            onToggleAiFallback = { viewModel.setAiTriggersEnabled(it) },
             isRecordingAudio = isRecordingRealAudio,
             recordingDurationSecs = recordingDurationSecs,
             liveRecognizedSpeech = liveRecognizedSpeech,
@@ -407,6 +412,8 @@ private fun SimulatorChatScreen(
     isGroup: Boolean,
     chatMessages: List<SimChatMessage>,
     isSimulating: Boolean,
+    isAiFallbackEnabled: Boolean,
+    onToggleAiFallback: (Boolean) -> Unit,
     isRecordingAudio: Boolean,
     recordingDurationSecs: Int,
     liveRecognizedSpeech: String,
@@ -464,6 +471,29 @@ private fun SimulatorChatScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                },
+                actions = {
+                    FilterChip(
+                        selected = isAiFallbackEnabled,
+                        onClick = { onToggleAiFallback(!isAiFallbackEnabled) },
+                        label = {
+                            Text(
+                                text = if (isAiFallbackEnabled) "IA Gatilhos" else "IA Off",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.AutoAwesome,
+                                contentDescription = "Alternar IA nas respostas",
+                                modifier = Modifier.size(15.dp)
+                            )
+                        },
+                        modifier = Modifier
+                            .padding(end = 8.dp)
+                            .testTag("simulator_ai_toggle_chip")
+                    )
                 },
                 navigationIcon = {
                     IconButton(onClick = onNavigateBack) {
@@ -1048,25 +1078,29 @@ private fun BotMessageBubble(message: SimChatMessage) {
                 bottomStart = 14.dp,
                 bottomEnd = 14.dp
             ),
-            color = MaterialTheme.colorScheme.surface,
+            color = when {
+                message.isError -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f)
+                message.isAiGenerated -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                else -> MaterialTheme.colorScheme.surface
+            },
             shadowElevation = 1.dp,
             modifier = Modifier.widthIn(min = 120.dp, max = 320.dp)
         ) {
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                if (message.matchedRuleName != null) {
+                if (message.matchedRuleName != null || message.isAiGenerated) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.padding(bottom = 4.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.SmartToy,
+                            imageVector = if (message.isAiGenerated) Icons.Default.AutoAwesome else Icons.Default.SmartToy,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(14.dp)
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            text = "Regra: ${message.matchedRuleName}",
+                            text = if (message.isAiGenerated) "Resposta assistida por IA (Gemini)" else "Regra: ${message.matchedRuleName}",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.primary

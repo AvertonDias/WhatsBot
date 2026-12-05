@@ -51,6 +51,7 @@ class WhatsBotApp : Application() {
 
     val firestoreSyncRepository by lazy {
         com.example.data.repository.FirestoreSyncRepository(
+            context = this,
             ruleRepository = ruleRepository,
             settingsRepository = settingsRepository,
             authRepository = authRepository
@@ -63,6 +64,10 @@ class WhatsBotApp : Application() {
 
     val audioTranscriptionService: AudioTranscriptionService by lazy {
         GeminiAudioTranscriptionService()
+    }
+
+    val aiReplyService: com.example.domain.ai.AiReplyService by lazy {
+        com.example.domain.ai.AiReplyService()
     }
 
     val webServerManager by lazy {
@@ -109,6 +114,7 @@ class WhatsBotApp : Application() {
             responseEngine = responseEngine,
             replyScheduler = replyScheduler,
             audioTranscriptionService = audioTranscriptionService,
+            aiReplyService = aiReplyService,
             context = this
         )
     }

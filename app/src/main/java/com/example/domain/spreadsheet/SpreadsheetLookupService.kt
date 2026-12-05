@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class SpreadsheetMapping(
@@ -30,7 +31,22 @@ data class SpreadsheetLookupResult(
     val mappingUsed: SpreadsheetMapping? = null
 )
 
+data class KnowledgeSpreadsheetStatus(
+    val urlOrSource: String,
+    val success: Boolean,
+    val rowCount: Int = 0,
+    val headers: List<String> = emptyList(),
+    val errorMessage: String? = null
+)
+
 object SpreadsheetLookupService {
+
+    private data class CachedSheet(
+        val csvContent: String,
+        val fetchedAtMs: Long
+    )
+
+    private val multiSheetCache = ConcurrentHashMap<String, CachedSheet>()
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -169,6 +185,75 @@ Andrade,Rosálina,4679-6209,-
         cachedUrl = ""
         cachedCsvContent = ""
         lastFetchTime = 0L
+        multiSheetCache.clear()
+    }
+
+    fun resolveGoogleSheetsCsvUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (!trimmed.contains("docs.google.com/spreadsheets")) return trimmed
+        if (trimmed.contains("pub?output=csv") || trimmed.contains("export?format=csv")) return trimmed
+
+        val sheetIdRegex = Regex("/d/([a-zA-Z0-9-_]+)")
+        val match = sheetIdRegex.find(trimmed) ?: return trimmed
+        val sheetId = match.groupValues[1]
+        val gidMatch = Regex("[?&#]gid=(\\d+)").find(trimmed)
+        val gidSuffix = if (gidMatch != null) "&gid=${gidMatch.groupValues[1]}" else ""
+        return "https://docs.google.com/spreadsheets/d/$sheetId/export?format=csv$gidSuffix"
+    }
+
+    suspend fun fetchSpreadsheetCsvStrict(
+        urlOrContent: String,
+        forceRefresh: Boolean = false
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val trimmed = urlOrContent.trim()
+        if (trimmed.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Link da planilha vazio."))
+        }
+
+        // Raw CSV pasted directly
+        if (!trimmed.startsWith("http://", ignoreCase = true) && !trimmed.startsWith("https://", ignoreCase = true)) {
+            if (trimmed.contains(",") || trimmed.contains(";") || trimmed.contains("\t") || trimmed.lines().size >= 2) {
+                return@withContext Result.success(trimmed)
+            }
+            return@withContext Result.failure(IllegalArgumentException("Informe uma URL válida (https://...) ou cole o conteúdo CSV."))
+        }
+
+        val fetchUrl = resolveGoogleSheetsCsvUrl(trimmed)
+        val now = System.currentTimeMillis()
+        if (!forceRefresh) {
+            val cached = multiSheetCache[fetchUrl]
+            if (cached != null && (now - cached.fetchedAtMs < 45_000L)) {
+                return@withContext Result.success(cached.csvContent)
+            }
+        }
+
+        try {
+            val request = Request.Builder()
+                .url(fetchUrl)
+                .header("User-Agent", "WhatsBot-Android/1.0")
+                .build()
+            httpClient.newCall(request).execute().use { response ->
+                val body = response.body?.string() ?: ""
+                if (!response.isSuccessful) {
+                    return@withContext Result.failure(
+                        Exception("Erro HTTP ${response.code} ao acessar planilha. Verifique se o link está compartilhado como público.")
+                    )
+                }
+                val lowerHead = body.take(400).lowercase()
+                if (lowerHead.contains("<!doctype html") || lowerHead.contains("<html") || lowerHead.contains("accounts.google.com")) {
+                    return@withContext Result.failure(
+                        Exception("A planilha retornou uma página HTML/login. No Google Sheets, compartilhe como \"Qualquer pessoa com o link pode ver\".")
+                    )
+                }
+                if (body.isBlank()) {
+                    return@withContext Result.failure(Exception("A planilha retornou conteúdo vazio."))
+                }
+                multiSheetCache[fetchUrl] = CachedSheet(body, now)
+                Result.success(body)
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(e.localizedMessage ?: "Falha de rede ao buscar planilha.", e))
+        }
     }
 
     /**
@@ -190,16 +275,7 @@ Andrade,Rosálina,4679-6209,-
         }
 
         // It's a URL (Google Sheets or CSV)
-        var fetchUrl = targetUrl
-        if (fetchUrl.contains("docs.google.com/spreadsheets") && !fetchUrl.contains("pub?output=csv") && !fetchUrl.contains("export?format=csv")) {
-            // Convert standard Google Sheets URL to CSV export link
-            val sheetIdRegex = Regex("/d/([a-zA-Z0-9-_]+)")
-            val match = sheetIdRegex.find(fetchUrl)
-            if (match != null) {
-                val sheetId = match.groupValues[1]
-                fetchUrl = "https://docs.google.com/spreadsheets/d/$sheetId/export?format=csv"
-            }
-        }
+        val fetchUrl = resolveGoogleSheetsCsvUrl(targetUrl)
 
         val now = System.currentTimeMillis()
         // Cache curto de 15 segundos para refletir alterações na planilha quase em tempo real
@@ -212,7 +288,8 @@ Andrade,Rosálina,4679-6209,-
             val response = httpClient.newCall(request).execute()
             if (response.isSuccessful) {
                 val body = response.body?.string() ?: ""
-                if (body.isNotBlank() && (body.contains(",") || body.contains(";"))) {
+                val lowerHead = body.take(300).lowercase()
+                if (body.isNotBlank() && !lowerHead.contains("<html") && (body.contains(",") || body.contains(";"))) {
                     cachedUrl = fetchUrl
                     cachedCsvContent = body
                     lastFetchTime = now
@@ -868,6 +945,209 @@ Andrade,Rosálina,4679-6209,-
             (lastNorm.isNotBlank() && lastNorm.contains(queryNorm))
         }
         return partialMatches
+    }
+
+    private fun parseCsvRow(line: String, separator: Char): List<String> {
+        val cells = mutableListOf<String>()
+        val current = StringBuilder()
+        var inQuotes = false
+        var i = 0
+        while (i < line.length) {
+            val ch = line[i]
+            when {
+                ch == '"' -> {
+                    if (inQuotes && i + 1 < line.length && line[i + 1] == '"') {
+                        current.append('"')
+                        i++
+                    } else {
+                        inQuotes = !inQuotes
+                    }
+                }
+                ch == separator && !inQuotes -> {
+                    cells.add(current.toString().trim())
+                    current.clear()
+                }
+                else -> current.append(ch)
+            }
+            i++
+        }
+        cells.add(current.toString().trim())
+        return cells
+    }
+
+    private fun detectCsvSeparator(lines: List<String>): Char {
+        val sample = lines.take(5).joinToString("\n")
+        val tabs = sample.count { it == '\t' }
+        val semis = sample.count { it == ';' }
+        val commas = sample.count { it == ',' }
+        return when {
+            tabs > semis && tabs > commas -> '\t'
+            semis > commas -> ';'
+            else -> ','
+        }
+    }
+
+    private fun parseTableRows(csvText: String): Pair<List<String>, List<List<String>>> {
+        val lines = csvText.lines().map { it.trim() }.filter { it.isNotBlank() }
+        if (lines.isEmpty()) return emptyList<String>() to emptyList()
+        val sep = detectCsvSeparator(lines)
+        val parsed = lines.map { parseCsvRow(it, sep) }.filter { row -> row.any { it.isNotBlank() } }
+        if (parsed.isEmpty()) return emptyList<String>() to emptyList()
+        val headers = parsed.first().mapIndexed { idx, h -> h.ifBlank { "Coluna_${getColumnLetter(idx)}" } }
+        val rows = parsed.drop(1)
+        return headers to rows
+    }
+
+    suspend fun inspectKnowledgeSpreadsheets(urls: List<String>): List<KnowledgeSpreadsheetStatus> = withContext(Dispatchers.IO) {
+        urls.map { it.trim() }.filter { it.isNotBlank() }.distinct().map { url ->
+            val res = fetchSpreadsheetCsvStrict(url, forceRefresh = true)
+            res.fold(
+                onSuccess = { csv ->
+                    val (headers, rows) = parseTableRows(csv)
+                    KnowledgeSpreadsheetStatus(
+                        urlOrSource = url,
+                        success = true,
+                        rowCount = rows.size,
+                        headers = headers.filter { it.isNotBlank() }
+                    )
+                },
+                onFailure = { err ->
+                    KnowledgeSpreadsheetStatus(
+                        urlOrSource = url,
+                        success = false,
+                        errorMessage = err.localizedMessage ?: "Erro ao ler planilha."
+                    )
+                }
+            )
+        }
+    }
+
+    /**
+     * Builds a compact, query-prioritized knowledge block from one or more configured spreadsheets
+     * so the AI can answer using the user's main answers/FAQ tables.
+     */
+    suspend fun buildKnowledgeContextForAi(
+        urls: List<String>,
+        messageText: String,
+        senderName: String? = null
+    ): String = withContext(Dispatchers.IO) {
+        val cleanUrls = urls.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (cleanUrls.isEmpty()) return@withContext ""
+
+        val queryTokens = (TextNormalizer.normalize(messageText) + " " + TextNormalizer.normalize(senderName.orEmpty()))
+            .split(Regex("\\s+"))
+            .map { it.trim() }
+            .filter { it.length >= 3 }
+            .distinct()
+
+        val sb = StringBuilder()
+        sb.appendLine("PLANILHAS COM AS RESPOSTAS PRINCIPAIS (use estas informações como base principal e fiel ao responder):")
+
+        var loadedCount = 0
+        for ((index, url) in cleanUrls.withIndex()) {
+            val csvRes = fetchSpreadsheetCsvStrict(url, forceRefresh = false)
+            val csvText = csvRes.getOrNull() ?: continue
+            val (headers, rows) = parseTableRows(csvText)
+            if (headers.isEmpty() && rows.isEmpty()) continue
+
+            loadedCount++
+            sb.appendLine()
+            sb.appendLine("=== Planilha ${index + 1} (${headers.joinToString(" | ")}) ===")
+
+            // Score rows by keyword relevance so even large sheets surface exact matching answers
+            val scoredRows = rows.mapIndexed { rowIdx, cells ->
+                val joined = cells.joinToString(" ")
+                val normRow = TextNormalizer.normalize(joined)
+                val hits = queryTokens.count { token -> normRow.contains(token) }
+                Triple(rowIdx, hits, cells)
+            }
+
+            val relevantRows = scoredRows.filter { it.second > 0 }
+                .sortedByDescending { it.second }
+                .take(35)
+                .map { it.third }
+
+            val topRows = if (relevantRows.size < 45) {
+                val remainingQuota = 45 - relevantRows.size
+                val relevantSet = relevantRows.toSet()
+                rows.filterNot { it in relevantSet }.take(remainingQuota)
+            } else {
+                emptyList()
+            }
+
+            val selectedRows = relevantRows + topRows
+            var charBudget = 4500
+            for (cells in selectedRows) {
+                val formattedPairs = cells.mapIndexedNotNull { colIdx, cell ->
+                    val valTrim = cell.trim()
+                    if (valTrim.isBlank()) null
+                    else {
+                        val h = headers.getOrElse(colIdx) { getColumnLetter(colIdx) }
+                        "$h: $valTrim"
+                    }
+                }.joinToString(" | ")
+                if (formattedPairs.isBlank()) continue
+                if (charBudget - formattedPairs.length < 0) break
+                sb.appendLine("- $formattedPairs")
+                charBudget -= (formattedPairs.length + 3)
+            }
+            if (sb.length > 13_000) break
+        }
+
+        if (loadedCount == 0) "" else sb.toString().trim()
+    }
+
+    /**
+     * Tries to resolve a person's real name from configured spreadsheets (or default directory)
+     * when the incoming senderName is blank or just a phone number.
+     */
+    suspend fun resolvePersonNameFromSpreadsheets(
+        senderName: String?,
+        senderPhone: String?,
+        urls: List<String>
+    ): String? = withContext(Dispatchers.IO) {
+        val rawDigits = listOfNotNull(senderPhone, senderName)
+            .map { it.filter { ch -> ch.isDigit() } }
+            .firstOrNull { it.length >= 8 }
+            ?: return@withContext null
+
+        val targetTail = rawDigits.takeLast(8)
+
+        // Check user-configured spreadsheets first
+        for (url in urls.map { it.trim() }.filter { it.isNotBlank() }.distinct()) {
+            val csv = fetchSpreadsheetCsvStrict(url, forceRefresh = false).getOrNull() ?: continue
+            val members = parseMembersFromCsv(csv)
+            val found = findMemberByPhone(members, rawDigits)
+            if (found != null && found.firstName.isNotBlank()) {
+                return@withContext found.fullName.ifBlank { found.firstName }
+            }
+            val (headers, rows) = parseTableRows(csv)
+            val nameColIdx = headers.indexOfFirst {
+                val n = TextNormalizer.normalize(it)
+                n == "nome" || n.contains("primeiro nome") || n.contains("nome completo")
+            }
+            if (nameColIdx >= 0) {
+                for (row in rows) {
+                    val rowDigitsMatch = row.any { cell ->
+                        val d = cell.filter { it.isDigit() }
+                        d.length >= 8 && d.endsWith(targetTail)
+                    }
+                    if (rowDigitsMatch) {
+                        val resolved = row.getOrNull(nameColIdx)?.trim()
+                        if (!resolved.isNullOrBlank()) return@withContext resolved
+                    }
+                }
+            }
+        }
+
+        // Also check built-in member list by phone
+        val defaultMembers = parseMembersFromCsv(DEFAULT_CONGREGATION_CSV)
+        val defaultFound = findMemberByPhone(defaultMembers, rawDigits)
+        if (defaultFound != null && defaultFound.firstName.isNotBlank()) {
+            return@withContext defaultFound.fullName.ifBlank { defaultFound.firstName }
+        }
+
+        null
     }
 }
 

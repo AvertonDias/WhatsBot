@@ -267,6 +267,12 @@ fun RuleItemCard(
                                 color = StatusGreen,
                                 showDot = false
                             )
+                        } else if (rule.responseType.equals("AI", ignoreCase = true)) {
+                            StatusBadge(
+                                text = "✨ IA (Gemini)",
+                                color = MaterialTheme.colorScheme.tertiary,
+                                showDot = false
+                            )
                         }
                     }
                 }
@@ -347,7 +353,11 @@ fun RuleItemCard(
                     .padding(10.dp)
             ) {
                 Text(
-                    text = "\"${rule.responseText}\"",
+                    text = if (rule.responseType.equals("AI", ignoreCase = true)) {
+                        rule.responseText.ifBlank { "✨ Resposta dinâmica gerada pela IA ao ativar o gatilho." }
+                    } else {
+                        "\"${rule.responseText}\""
+                    },
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 2,

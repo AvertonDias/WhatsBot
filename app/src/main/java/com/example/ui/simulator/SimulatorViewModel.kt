@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.WhatsBotApp
+import com.example.domain.ai.AiAssistantSettings
 import com.example.domain.audio.AudioPlayerManager
 import com.example.domain.audio.NativeSpeechRecognizerManager
 import com.example.domain.audio.VoiceRecorderManager
@@ -11,8 +12,10 @@ import com.example.domain.engine.SimulationResult
 import com.example.domain.model.IncomingMessage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -30,7 +33,9 @@ data class SimChatMessage(
     val audioFilePath: String? = null,
     val matchedRuleName: String? = null,
     val isSystemPrompt: Boolean = false,
-    val isTranscribing: Boolean = false
+    val isTranscribing: Boolean = false,
+    val isAiGenerated: Boolean = false,
+    val isError: Boolean = false
 )
 
 class SimulatorViewModel(application: Application) : AndroidViewModel(application) {
@@ -38,6 +43,16 @@ class SimulatorViewModel(application: Application) : AndroidViewModel(applicatio
     private val app = application as WhatsBotApp
     private val messageEngine = app.messageEngine
     private val audioTranscriptionService = app.audioTranscriptionService
+    private val settingsRepository = app.settingsRepository
+
+    val aiAssistantSettings: StateFlow<AiAssistantSettings> = settingsRepository.aiAssistantSettings
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AiAssistantSettings())
+
+    fun setAiTriggersEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.setAiTriggersEnabled(enabled)
+        }
+    }
 
     val voiceRecorder = VoiceRecorderManager(application.applicationContext)
     val nativeSpeechRecognizer = NativeSpeechRecognizerManager(application.applicationContext)
@@ -211,17 +226,19 @@ class SimulatorViewModel(application: Application) : AndroidViewModel(applicatio
             val result = messageEngine.simulateMessage(simulatedIncomingMessage)
             _lastResult.value = result
 
-            val botReplyText = if (result.matchResult.matched && result.generatedReply != null) {
-                result.generatedReply.text
-            } else {
-                "⚠️ (Nenhuma regra correspondeu à sua mensagem de voz \"$chosenText\")."
+            val botReplyText = when {
+                result.aiError != null -> "⚠️ Erro na IA: ${result.aiError}"
+                result.generatedReply != null -> result.generatedReply.text
+                else -> "⚠️ (Nenhuma regra correspondeu à sua mensagem de voz \"$chosenText\")."
             }
 
             val botMessage = SimChatMessage(
                 text = botReplyText,
                 isUser = false,
                 timestamp = timeFormat.format(Date()),
-                matchedRuleName = result.matchResult.rule?.name
+                matchedRuleName = if (result.isAiGenerated) "IA Gemini" else result.matchResult.rule?.name,
+                isAiGenerated = result.isAiGenerated,
+                isError = result.aiError != null
             )
 
             _chatMessages.value = _chatMessages.value + botMessage
@@ -288,17 +305,19 @@ class SimulatorViewModel(application: Application) : AndroidViewModel(applicatio
             val result = messageEngine.simulateMessage(simulatedIncomingMessage)
             _lastResult.value = result
 
-            val botReplyText = if (result.matchResult.matched && result.generatedReply != null) {
-                result.generatedReply.text
-            } else {
-                "⚠️ (Nenhuma regra correspondeu à mensagem recebida. Verifique suas palavras-chave ou RegEx)."
+            val botReplyText = when {
+                result.aiError != null -> "⚠️ Erro na IA: ${result.aiError}"
+                result.generatedReply != null -> result.generatedReply.text
+                else -> "⚠️ (Nenhuma regra correspondeu à mensagem recebida. Verifique suas palavras-chave ou ative a IA)."
             }
 
             val botMessage = SimChatMessage(
                 text = botReplyText,
                 isUser = false,
                 timestamp = timeFormat.format(Date()),
-                matchedRuleName = result.matchResult.rule?.name
+                matchedRuleName = if (result.isAiGenerated) "IA Gemini" else result.matchResult.rule?.name,
+                isAiGenerated = result.isAiGenerated,
+                isError = result.aiError != null
             )
 
             _chatMessages.value = _chatMessages.value + botMessage

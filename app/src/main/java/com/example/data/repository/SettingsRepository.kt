@@ -58,6 +58,15 @@ class SettingsRepository(private val context: Context) {
         val EVOLUTION_API_KEY = stringPreferencesKey("evolution_api_key")
         val EVOLUTION_INSTANCE_NAME = stringPreferencesKey("evolution_instance_name")
         val EVOLUTION_AUTO_CONNECT = booleanPreferencesKey("evolution_auto_connect")
+        val AI_TRIGGERS_ENABLED = booleanPreferencesKey("ai_triggers_enabled")
+        val AI_ENHANCE_TEXT_RULES = booleanPreferencesKey("ai_enhance_text_rules")
+        val AI_AUTO_REPLY_ON_NO_MATCH = booleanPreferencesKey("ai_unmatched_fallback_enabled")
+        val AI_INCLUDE_RULES_CONTEXT = booleanPreferencesKey("ai_include_rules_context")
+        val AI_REPLY_IN_GROUPS = booleanPreferencesKey("ai_reply_in_groups")
+        val AI_TONE = stringPreferencesKey("ai_tone")
+        val AI_SYSTEM_PROMPT = stringPreferencesKey("ai_system_prompt")
+        val AI_ADD_SIGNATURE = booleanPreferencesKey("ai_add_signature")
+        val AI_KNOWLEDGE_SPREADSHEET_URLS = stringPreferencesKey("ai_knowledge_spreadsheet_urls")
     }
 
     suspend fun getTuyaSettingsSync(): com.example.domain.tuya.TuyaSettings {
@@ -356,6 +365,82 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setEvolutionAutoConnect(autoConnect: Boolean) {
         context.dataStore.edit { it[PreferencesKeys.EVOLUTION_AUTO_CONNECT] = autoConnect }
+    }
+
+    private fun decodeSpreadsheetUrls(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return try {
+            val arr = org.json.JSONArray(raw)
+            (0 until arr.length())
+                .map { arr.optString(it, "").trim() }
+                .filter { it.isNotBlank() }
+                .distinct()
+        } catch (_: Exception) {
+            raw.lines().map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        }
+    }
+
+    private fun encodeSpreadsheetUrls(urls: List<String>): String {
+        val arr = org.json.JSONArray()
+        urls.map { it.trim() }.filter { it.isNotBlank() }.distinct().forEach { arr.put(it) }
+        return arr.toString()
+    }
+
+    val aiAssistantSettings: Flow<com.example.domain.ai.AiAssistantSettings> = context.dataStore.data.map { prefs ->
+        val toneName = prefs[PreferencesKeys.AI_TONE] ?: com.example.domain.ai.AiTone.FRIENDLY.name
+        val tone = try {
+            com.example.domain.ai.AiTone.valueOf(toneName)
+        } catch (_: Exception) {
+            com.example.domain.ai.AiTone.FRIENDLY
+        }
+        com.example.domain.ai.AiAssistantSettings(
+            aiTriggersEnabled = prefs[PreferencesKeys.AI_TRIGGERS_ENABLED] ?: true,
+            enhanceTextRulesWithAi = prefs[PreferencesKeys.AI_ENHANCE_TEXT_RULES] ?: false,
+            autoReplyOnNoMatch = prefs[PreferencesKeys.AI_AUTO_REPLY_ON_NO_MATCH] ?: false,
+            includeRulesContext = prefs[PreferencesKeys.AI_INCLUDE_RULES_CONTEXT] ?: true,
+            replyInGroups = prefs[PreferencesKeys.AI_REPLY_IN_GROUPS] ?: false,
+            tone = tone,
+            systemPrompt = prefs[PreferencesKeys.AI_SYSTEM_PROMPT]
+                ?: com.example.domain.ai.AiAssistantSettings.DEFAULT_SYSTEM_PROMPT,
+            addAiSignature = prefs[PreferencesKeys.AI_ADD_SIGNATURE] ?: false,
+            knowledgeSpreadsheetUrls = decodeSpreadsheetUrls(prefs[PreferencesKeys.AI_KNOWLEDGE_SPREADSHEET_URLS])
+        )
+    }
+
+    suspend fun getAiAssistantSettingsSync(): com.example.domain.ai.AiAssistantSettings {
+        return try {
+            aiAssistantSettings.first()
+        } catch (_: Exception) {
+            com.example.domain.ai.AiAssistantSettings()
+        }
+    }
+
+    suspend fun setAiTriggersEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[PreferencesKeys.AI_TRIGGERS_ENABLED] = enabled }
+    }
+
+    suspend fun setAiAutoReplyOnNoMatch(enabled: Boolean) {
+        context.dataStore.edit { it[PreferencesKeys.AI_AUTO_REPLY_ON_NO_MATCH] = enabled }
+    }
+
+    suspend fun setAiKnowledgeSpreadsheetUrls(urls: List<String>) {
+        context.dataStore.edit {
+            it[PreferencesKeys.AI_KNOWLEDGE_SPREADSHEET_URLS] = encodeSpreadsheetUrls(urls)
+        }
+    }
+
+    suspend fun updateAiAssistantSettings(settings: com.example.domain.ai.AiAssistantSettings) {
+        context.dataStore.edit {
+            it[PreferencesKeys.AI_TRIGGERS_ENABLED] = settings.aiTriggersEnabled
+            it[PreferencesKeys.AI_ENHANCE_TEXT_RULES] = settings.enhanceTextRulesWithAi
+            it[PreferencesKeys.AI_AUTO_REPLY_ON_NO_MATCH] = settings.autoReplyOnNoMatch
+            it[PreferencesKeys.AI_INCLUDE_RULES_CONTEXT] = settings.includeRulesContext
+            it[PreferencesKeys.AI_REPLY_IN_GROUPS] = settings.replyInGroups
+            it[PreferencesKeys.AI_TONE] = settings.tone.name
+            it[PreferencesKeys.AI_SYSTEM_PROMPT] = settings.systemPrompt.trim()
+            it[PreferencesKeys.AI_ADD_SIGNATURE] = settings.addAiSignature
+            it[PreferencesKeys.AI_KNOWLEDGE_SPREADSHEET_URLS] = encodeSpreadsheetUrls(settings.knowledgeSpreadsheetUrls)
+        }
     }
 
     suspend fun resetToDefaults() {

@@ -5,6 +5,7 @@ import com.example.data.repository.ContactRepository
 import com.example.data.repository.MessageRepository
 import com.example.data.repository.RuleRepository
 import com.example.data.repository.SettingsRepository
+import com.example.domain.ai.AiReplyService
 import com.example.domain.audio.AudioTranscriptionService
 import com.example.domain.flow.CodeFlowManager
 import com.example.domain.menu.MenuSessionManager
@@ -32,7 +33,9 @@ data class SimulationResult(
     val wouldSend: Boolean,
     val note: String,
     val isAudioTranscribed: Boolean = false,
-    val transcribedText: String? = null
+    val transcribedText: String? = null,
+    val isAiGenerated: Boolean = false,
+    val aiError: String? = null
 )
 
 class MessageEngine(
@@ -47,7 +50,8 @@ class MessageEngine(
     private val audioTranscriptionService: AudioTranscriptionService? = null,
     val menuSessionManager: MenuSessionManager = MenuSessionManager(),
     val codeFlowManager: CodeFlowManager = CodeFlowManager(),
-    private val context: android.content.Context? = null
+    private val context: android.content.Context? = null,
+    private val aiReplyService: AiReplyService? = null
 ) {
 
     private val inactivityScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
@@ -449,6 +453,46 @@ class MessageEngine(
             val matchResult = ruleEngine.findMatchingRule(message, enabledRules)
 
             if (!matchResult.matched || matchResult.rule == null) {
+                val aiSettings = settingsRepository.getAiAssistantSettingsSync()
+                if (aiReplyService != null && aiSettings.autoReplyOnNoMatch && (!message.isGroup || aiSettings.replyInGroups)) {
+                    val convKey = message.conversationId ?: message.senderName ?: "unknown"
+                    val recentHistory = try {
+                        messageRepository.getMessagesForConversation(convKey).first().takeLast(8)
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                    val aiResult = aiReplyService.generateAutoReply(
+                        incomingMessage = message,
+                        settings = aiSettings,
+                        activeRules = enabledRules,
+                        recentHistory = recentHistory
+                    )
+                    if (aiResult.isSuccess) {
+                        val aiText = aiResult.getOrThrow()
+                        val aiReply = Reply(
+                            text = aiText,
+                            delayMs = Random.nextLong(1500L, 3001L)
+                        )
+                        messageRepository.logAction(
+                            action = "AI_REPLY_GENERATED",
+                            status = "SUCESSO",
+                            messageId = message.id,
+                            details = "Resposta gerada com IA (Gemini) para \"$contactIdentifier\"."
+                        )
+                        sendDirectReply(message, aiReply, contactIdentifier, ruleId = null)
+                        return
+                    } else {
+                        val errMsg = aiResult.exceptionOrNull()?.localizedMessage ?: "Erro desconhecido na IA"
+                        messageRepository.logAction(
+                            action = "AI_REPLY_ERROR",
+                            status = "ERRO",
+                            messageId = message.id,
+                            details = "Falha ao gerar resposta automática com IA.",
+                            error = errMsg
+                        )
+                    }
+                }
+
                 messageRepository.logAction(
                     action = "RULE_NOT_MATCHED",
                     status = "SEM_CORRESPONDÊNCIA",
@@ -487,7 +531,73 @@ class MessageEngine(
             }
 
             // 9. Generate response
-            val reply = if (isEntrarNwRule) {
+            val aiSettings = settingsRepository.getAiAssistantSettingsSync()
+            val isAiRule = rule.responseType.equals("AI", ignoreCase = true)
+            val isTextRuleWithAi = rule.responseType.equals("TEXT", ignoreCase = true) &&
+                aiSettings.aiTriggersEnabled &&
+                aiSettings.enhanceTextRulesWithAi &&
+                aiReplyService != null
+
+            val reply: Reply = if (isAiRule) {
+                if (aiReplyService == null || !aiSettings.aiTriggersEnabled) {
+                    messageRepository.logAction(
+                        action = "AI_RULE_PAUSED",
+                        status = "IGNORADA",
+                        messageId = message.id,
+                        ruleId = rule.id,
+                        details = "Regra de IA \"${rule.name}\" acionada, mas a IA está pausada nas configurações."
+                    )
+                    return
+                }
+                val convKey = message.conversationId ?: message.senderName ?: "unknown"
+                val recentHistory = try {
+                    messageRepository.getMessagesForConversation(convKey).first().takeLast(8)
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                val resolvedInstruction = if (rule.responseText.isNotBlank()) {
+                    VariableResolver.resolve(
+                        template = rule.responseText,
+                        message = message,
+                        nowTimestamp = System.currentTimeMillis(),
+                        context = context
+                    )
+                } else {
+                    ""
+                }
+                val aiResult = aiReplyService.generateTriggeredReply(
+                    incomingMessage = message,
+                    matchedRule = rule,
+                    matchedPattern = matchResult.matchedPattern,
+                    resolvedBaseText = resolvedInstruction,
+                    settings = aiSettings,
+                    activeRules = enabledRules,
+                    recentHistory = recentHistory,
+                    isEnhanceTextMode = false
+                )
+                if (aiResult.isSuccess) {
+                    val delayMs = responseEngine.calculateDelaySeconds(rule.delayMin, rule.delayMax) * 1000L
+                    messageRepository.logAction(
+                        action = "AI_RULE_REPLY_GENERATED",
+                        status = "SUCESSO",
+                        messageId = message.id,
+                        ruleId = rule.id,
+                        details = "Resposta gerada com IA (Gemini) pelo gatilho \"${matchResult.matchedPattern}\" da regra \"${rule.name}\"."
+                    )
+                    Reply(text = aiResult.getOrThrow(), delayMs = delayMs)
+                } else {
+                    val errMsg = aiResult.exceptionOrNull()?.localizedMessage ?: "Erro desconhecido na IA"
+                    messageRepository.logAction(
+                        action = "AI_REPLY_ERROR",
+                        status = "ERRO",
+                        messageId = message.id,
+                        ruleId = rule.id,
+                        details = "Falha ao gerar resposta com IA para o gatilho \"${rule.name}\".",
+                        error = errMsg
+                    )
+                    return
+                }
+            } else if (isEntrarNwRule) {
                 val effectiveSpreadsheetUrl = rule.spreadsheetUrl.ifBlank { spreadsheetUrl }
                 codeFlowManager.startFlowForRequester(
                     message = message,
@@ -497,6 +607,36 @@ class MessageEngine(
                     delayMin = rule.delayMin,
                     delayMax = rule.delayMax
                 )
+            } else if (isTextRuleWithAi) {
+                val baseReply = responseEngine.generateReply(rule, message)
+                val convKey = message.conversationId ?: message.senderName ?: "unknown"
+                val recentHistory = try {
+                    messageRepository.getMessagesForConversation(convKey).first().takeLast(8)
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                val aiResult = aiReplyService!!.generateTriggeredReply(
+                    incomingMessage = message,
+                    matchedRule = rule,
+                    matchedPattern = matchResult.matchedPattern,
+                    resolvedBaseText = baseReply.text,
+                    settings = aiSettings,
+                    activeRules = enabledRules,
+                    recentHistory = recentHistory,
+                    isEnhanceTextMode = true
+                )
+                if (aiResult.isSuccess) {
+                    messageRepository.logAction(
+                        action = "AI_RULE_REPLY_GENERATED",
+                        status = "SUCESSO",
+                        messageId = message.id,
+                        ruleId = rule.id,
+                        details = "Resposta de texto adaptada com IA (Gemini) para a regra \"${rule.name}\"."
+                    )
+                    baseReply.copy(text = aiResult.getOrThrow())
+                } else {
+                    baseReply
+                }
             } else {
                 responseEngine.generateReply(rule, message)
             }
@@ -779,6 +919,47 @@ class MessageEngine(
         val matchResult = ruleEngine.findMatchingRule(message, rules)
 
         if (!matchResult.matched || matchResult.rule == null) {
+            val aiSettings = settingsRepository.getAiAssistantSettingsSync()
+            if (aiReplyService != null && aiSettings.autoReplyOnNoMatch && (!message.isGroup || aiSettings.replyInGroups)) {
+                val convKey = message.conversationId ?: message.senderName ?: "unknown"
+                val recentHistory = try {
+                    messageRepository.getMessagesForConversation(convKey).first().takeLast(8)
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                val aiResult = aiReplyService.generateAutoReply(
+                    incomingMessage = message,
+                    settings = aiSettings,
+                    activeRules = rules,
+                    recentHistory = recentHistory
+                )
+                val audioNote = if (isAudioTranscribed) " (Transcreveu áudio: \"$transcribedText\")" else ""
+                if (aiResult.isSuccess) {
+                    val aiText = aiResult.getOrThrow()
+                    return SimulationResult(
+                        matchResult = matchResult,
+                        generatedReply = Reply(text = aiText, delayMs = 800L),
+                        wouldSend = true,
+                        note = "Resposta gerada pela IA (Gemini) sem regra fixa correspondente.$audioNote",
+                        isAudioTranscribed = isAudioTranscribed,
+                        transcribedText = transcribedText,
+                        isAiGenerated = true
+                    )
+                } else {
+                    val errMsg = aiResult.exceptionOrNull()?.localizedMessage ?: "Erro desconhecido ao consultar a IA."
+                    return SimulationResult(
+                        matchResult = matchResult,
+                        generatedReply = null,
+                        wouldSend = false,
+                        note = "Falha na resposta com IA: $errMsg",
+                        isAudioTranscribed = isAudioTranscribed,
+                        transcribedText = transcribedText,
+                        isAiGenerated = false,
+                        aiError = errMsg
+                    )
+                }
+            }
+
             return SimulationResult(
                 matchResult = matchResult,
                 generatedReply = null,
@@ -798,27 +979,128 @@ class MessageEngine(
             matchResult.rule.name.contains("Fluxo de Código", ignoreCase = true) ||
             matchResult.rule.responseType.equals("FLOW", ignoreCase = true)
 
+        val aiSettings = settingsRepository.getAiAssistantSettingsSync()
+        val matchedRule = matchResult.rule
+        val isAiRule = matchedRule.responseType.equals("AI", ignoreCase = true)
+        val isTextRuleWithAi = matchedRule.responseType.equals("TEXT", ignoreCase = true) &&
+            aiSettings.aiTriggersEnabled &&
+            aiSettings.enhanceTextRulesWithAi &&
+            aiReplyService != null
+        val audioNote = if (isAudioTranscribed) " (Transcreveu áudio: \"$transcribedText\")" else ""
+
+        if (isAiRule) {
+            if (aiReplyService == null || !aiSettings.aiTriggersEnabled) {
+                return SimulationResult(
+                    matchResult = matchResult,
+                    generatedReply = null,
+                    wouldSend = false,
+                    note = "Regra IA \"${matchedRule.name}\" ativada pelo gatilho, mas a IA está pausada nas configurações.",
+                    isAudioTranscribed = isAudioTranscribed,
+                    transcribedText = transcribedText
+                )
+            }
+            val convKey = message.conversationId ?: message.senderName ?: "unknown"
+            val recentHistory = try {
+                messageRepository.getMessagesForConversation(convKey).first().takeLast(8)
+            } catch (_: Exception) {
+                emptyList()
+            }
+            val resolvedInstruction = if (matchedRule.responseText.isNotBlank()) {
+                VariableResolver.resolve(
+                    template = matchedRule.responseText,
+                    message = message,
+                    nowTimestamp = System.currentTimeMillis(),
+                    context = context
+                )
+            } else {
+                ""
+            }
+            val aiResult = aiReplyService.generateTriggeredReply(
+                incomingMessage = message,
+                matchedRule = matchedRule,
+                matchedPattern = matchResult.matchedPattern,
+                resolvedBaseText = resolvedInstruction,
+                settings = aiSettings,
+                activeRules = rules,
+                recentHistory = recentHistory,
+                isEnhanceTextMode = false
+            )
+            return if (aiResult.isSuccess) {
+                val delayMs = responseEngine.calculateDelaySeconds(matchedRule.delayMin, matchedRule.delayMax) * 1000L
+                SimulationResult(
+                    matchResult = matchResult,
+                    generatedReply = Reply(text = aiResult.getOrThrow(), delayMs = delayMs),
+                    wouldSend = true,
+                    note = "Regra IA \"${matchedRule.name}\" ativada pelo gatilho \"${matchResult.matchedPattern ?: matchedRule.matchType.label}\".$audioNote",
+                    isAudioTranscribed = isAudioTranscribed,
+                    transcribedText = transcribedText,
+                    isAiGenerated = true
+                )
+            } else {
+                val errMsg = aiResult.exceptionOrNull()?.localizedMessage ?: "Erro desconhecido ao consultar a IA."
+                SimulationResult(
+                    matchResult = matchResult,
+                    generatedReply = null,
+                    wouldSend = false,
+                    note = "Falha na regra IA \"${matchedRule.name}\": $errMsg",
+                    isAudioTranscribed = isAudioTranscribed,
+                    transcribedText = transcribedText,
+                    isAiGenerated = false,
+                    aiError = errMsg
+                )
+            }
+        }
+
+        var usedAi = false
         val reply = if (isEntrarNwRule) {
-            val effectiveSpreadsheetUrl = matchResult.rule.spreadsheetUrl.ifBlank { spreadsheetUrl }
+            val effectiveSpreadsheetUrl = matchedRule.spreadsheetUrl.ifBlank { spreadsheetUrl }
             codeFlowManager.startFlowForRequester(
                 message = message,
                 contactIdentifier = contactIdentifier,
                 spreadsheetUrl = effectiveSpreadsheetUrl,
-                customTemplate = matchResult.rule.responseText,
-                delayMin = matchResult.rule.delayMin,
-                delayMax = matchResult.rule.delayMax
+                customTemplate = matchedRule.responseText,
+                delayMin = matchedRule.delayMin,
+                delayMax = matchedRule.delayMax
             )
+        } else if (isTextRuleWithAi) {
+            val baseReply = responseEngine.generateReply(matchedRule, message)
+            val convKey = message.conversationId ?: message.senderName ?: "unknown"
+            val recentHistory = try {
+                messageRepository.getMessagesForConversation(convKey).first().takeLast(8)
+            } catch (_: Exception) {
+                emptyList()
+            }
+            val aiResult = aiReplyService!!.generateTriggeredReply(
+                incomingMessage = message,
+                matchedRule = matchedRule,
+                matchedPattern = matchResult.matchedPattern,
+                resolvedBaseText = baseReply.text,
+                settings = aiSettings,
+                activeRules = rules,
+                recentHistory = recentHistory,
+                isEnhanceTextMode = true
+            )
+            if (aiResult.isSuccess) {
+                usedAi = true
+                baseReply.copy(text = aiResult.getOrThrow())
+            } else {
+                baseReply
+            }
         } else {
-            responseEngine.generateReply(matchResult.rule, message)
+            responseEngine.generateReply(matchedRule, message)
         }
-        val audioNote = if (isAudioTranscribed) " (Transcreveu áudio: \"$transcribedText\")" else ""
         return SimulationResult(
             matchResult = matchResult,
             generatedReply = reply,
             wouldSend = true,
-            note = "Regra \"${matchResult.rule.name}\" venceu com prioridade ${matchResult.rule.priority}.$audioNote",
+            note = if (usedAi) {
+                "Regra \"${matchedRule.name}\" adaptada com IA (Gemini).$audioNote"
+            } else {
+                "Regra \"${matchedRule.name}\" venceu com prioridade ${matchedRule.priority}.$audioNote"
+            },
             isAudioTranscribed = isAudioTranscribed,
-            transcribedText = transcribedText
+            transcribedText = transcribedText,
+            isAiGenerated = usedAi
         )
     }
 }

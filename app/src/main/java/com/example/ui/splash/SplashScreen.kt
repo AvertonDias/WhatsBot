@@ -40,6 +40,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
@@ -61,6 +62,7 @@ fun SplashScreen(
     authViewModel: AuthViewModel,
     onAuthChecked: (isLoggedIn: Boolean) -> Unit
 ) {
+    val context = LocalContext.current
     // Animações de entrada: Deslizamento de baixo para cima (Slide-Up) e Fade Suave
     val alphaAnim = remember { Animatable(0f) }
     val offsetYAnim = remember { Animatable(80f) }
@@ -102,7 +104,7 @@ fun SplashScreen(
         // Checagem de autenticação assíncrona com timeout de segurança de 2.5s
         val authJob = async {
             val isLogged = withTimeoutOrNull(2500L) {
-                authViewModel.checkAuthStatus()
+                authViewModel.checkAuthStatus(context)
             } ?: false
             isLogged
         }

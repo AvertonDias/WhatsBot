@@ -47,6 +47,7 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
                         _successMessage.value = result.message ?: "Conta criada com sucesso!"
                         onSuccess()
                     }
+                    is AuthResult.Cancelled -> Unit
                     is AuthResult.Error -> {
                         _errorMessage.value = result.message
                     }
@@ -68,6 +69,7 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
                         _successMessage.value = result.message ?: "Login realizado com sucesso!"
                         onSuccess()
                     }
+                    is AuthResult.Cancelled -> Unit
                     is AuthResult.Error -> {
                         _errorMessage.value = result.message
                     }
@@ -89,6 +91,7 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
                         _successMessage.value = result.message ?: "Conectado com Google!"
                         onSuccess()
                     }
+                    is AuthResult.Cancelled -> Unit
                     is AuthResult.Error -> {
                         _errorMessage.value = result.message
                     }
@@ -109,6 +112,7 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
                     is AuthResult.Success -> {
                         _successMessage.value = result.message ?: "E-mail de recuperação enviado!"
                     }
+                    is AuthResult.Cancelled -> Unit
                     is AuthResult.Error -> {
                         _errorMessage.value = result.message
                     }
@@ -129,10 +133,16 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
         _successMessage.value = null
     }
 
-    suspend fun checkAuthStatus(): Boolean {
+    suspend fun checkAuthStatus(context: Context? = null): Boolean {
         return try {
-            authRepository.isLoggedIn.first()
-        } catch (e: Exception) {
+            if (authRepository.isLoggedIn.first()) {
+                true
+            } else if (context != null) {
+                authRepository.attemptSilentSignIn(context)
+            } else {
+                false
+            }
+        } catch (_: Exception) {
             false
         }
     }
