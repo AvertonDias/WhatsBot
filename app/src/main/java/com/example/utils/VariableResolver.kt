@@ -21,6 +21,8 @@ object VariableResolver {
         VariableInfo("#Nome", "Nome completo", "Nome completo do remetente", "Contato", "João da Silva"),
         VariableInfo("#Primeiro_Nome", "Primeiro nome", "Apenas o primeiro nome do remetente", "Contato", "João"),
         VariableInfo("#Sobrenome", "Sobrenome", "Sobrenome ou nomes restantes", "Contato", "Silva"),
+        VariableInfo("#Nome_Assistente", "Nome da assistente", "Nome configurado para a assistente virtual", "Assistente", "Alice"),
+        VariableInfo("#Nome_Responsavel", "Nome do responsável", "Nome configurado para o responsável humano", "Assistente", "Ton"),
         VariableInfo("{telefone}", "Telefone", "Número de telefone do remetente", "Contato", "+55 11 99999-0000"),
 
         // Data
@@ -62,7 +64,9 @@ object VariableResolver {
         message: IncomingMessage,
         nowTimestamp: Long = System.currentTimeMillis(),
         context: Context? = null,
-        spreadsheetResult: com.example.domain.spreadsheet.SpreadsheetLookupResult? = null
+        spreadsheetResult: com.example.domain.spreadsheet.SpreadsheetLookupResult? = null,
+        assistantName: String? = null,
+        ownerName: String? = null
     ): String {
         val fullName = if (!spreadsheetResult?.fullName.isNullOrBlank()) {
             spreadsheetResult!!.fullName!!
@@ -208,6 +212,19 @@ object VariableResolver {
             .replace(Regex("#SENDER_NUMBER\\b", RegexOption.IGNORE_CASE), phone)
             .replace(Regex("\\{telefone\\}", RegexOption.IGNORE_CASE), phone)
 
+        val resolvedAssistant = assistantName?.trim()?.takeIf { it.isNotBlank() }
+            ?: com.example.domain.ai.AiAssistantSettings.DEFAULT_ASSISTANT_NAME
+        val resolvedOwner = ownerName?.trim()?.takeIf { it.isNotBlank() }
+            ?: com.example.domain.ai.AiAssistantSettings.DEFAULT_OWNER_NAME
+
+        result = result
+            .replace(Regex("#Nome_Assistente\\b", RegexOption.IGNORE_CASE), resolvedAssistant)
+            .replace(Regex("#NomeAssistente\\b", RegexOption.IGNORE_CASE), resolvedAssistant)
+            .replace(Regex("\\{nome_assistente\\}", RegexOption.IGNORE_CASE), resolvedAssistant)
+            .replace(Regex("#Nome_Responsavel\\b", RegexOption.IGNORE_CASE), resolvedOwner)
+            .replace(Regex("#NomeResponsavel\\b", RegexOption.IGNORE_CASE), resolvedOwner)
+            .replace(Regex("\\{nome_responsavel\\}", RegexOption.IGNORE_CASE), resolvedOwner)
+
         // STEP 7: Device, Date & Time Variables
         result = result
             .replace(Regex("#Bateria\\b", RegexOption.IGNORE_CASE), battery)
@@ -283,5 +300,50 @@ object VariableResolver {
 
     private fun replaceCaseInsensitive(text: String, target: String, replacement: String): String {
         return text.replace(Regex(Regex.escape(target), RegexOption.IGNORE_CASE), replacement)
+    }
+
+    /**
+     * Formata a saudação substituindo #Primeiro_Nome (se legível), #Nome_Assistente e #Nome_Responsavel.
+     * Quando não há primeiro nome legível, remove ", #Primeiro_Nome" para produzir "Olá! ...".
+     */
+    fun formatGreeting(
+        template: String,
+        message: IncomingMessage,
+        assistantName: String,
+        ownerName: String,
+        resolvedFirstName: String?,
+        nowTimestamp: Long = System.currentTimeMillis(),
+        context: Context? = null
+    ): String {
+        val cleanFirst = resolvedFirstName?.trim().orEmpty()
+        val effectiveTemplate = if (cleanFirst.isBlank()) {
+            template
+                .replace(Regex(",\\s*(?:#Primeiro_Nome|#PrimeiroNome|\\{primeiro_nome\\})\\b", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("\\s*(?:#Primeiro_Nome|#PrimeiroNome|\\{primeiro_nome\\})\\b\\s*,?", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("Ol[áa]\\s+!", RegexOption.IGNORE_CASE), "Olá!")
+                .replace(Regex(" {2,}"), " ")
+        } else {
+            template
+        }
+
+        val spreadsheetNameOverride = if (cleanFirst.isNotBlank()) {
+            com.example.domain.spreadsheet.SpreadsheetLookupResult(
+                found = true,
+                firstName = cleanFirst,
+                fullName = cleanFirst
+            )
+        } else {
+            null
+        }
+
+        return resolve(
+            template = effectiveTemplate,
+            message = message,
+            nowTimestamp = nowTimestamp,
+            context = context,
+            spreadsheetResult = spreadsheetNameOverride,
+            assistantName = assistantName,
+            ownerName = ownerName
+        )
     }
 }

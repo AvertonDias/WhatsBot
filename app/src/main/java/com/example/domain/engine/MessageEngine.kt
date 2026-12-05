@@ -1,14 +1,19 @@
 package com.example.domain.engine
 
+import com.example.automation.HandoffNotifier
 import com.example.automation.ReplyScheduler
+import com.example.data.entity.MessageEntity
 import com.example.data.repository.ContactRepository
 import com.example.data.repository.MessageRepository
 import com.example.data.repository.RuleRepository
 import com.example.data.repository.SettingsRepository
+import com.example.domain.ai.AiAssistantSettings
 import com.example.domain.ai.AiReplyService
 import com.example.domain.audio.AudioTranscriptionService
 import com.example.domain.audio.WhatsAppVoiceNoteResolver
 import com.example.domain.flow.CodeFlowManager
+import com.example.domain.handoff.HandoffManager
+import com.example.domain.handoff.HandoffReason
 import com.example.domain.menu.MenuSessionManager
 import com.example.domain.model.AutomationRule
 import com.example.domain.model.IncomingMessage
@@ -55,7 +60,8 @@ class MessageEngine(
     val codeFlowManager: CodeFlowManager = CodeFlowManager(),
     private val context: android.content.Context? = null,
     private val aiReplyService: AiReplyService? = null,
-    private val voiceNoteResolver: WhatsAppVoiceNoteResolver = WhatsAppVoiceNoteResolver()
+    private val voiceNoteResolver: WhatsAppVoiceNoteResolver = WhatsAppVoiceNoteResolver(),
+    val handoffManager: HandoffManager = HandoffManager(settingsRepository)
 ) {
 
     private data class PendingSpreadsheetChoice(
@@ -69,6 +75,237 @@ class MessageEngine(
     private val inactivityJobs = ConcurrentHashMap<String, Job>()
     private val lastIncomingMessages = ConcurrentHashMap<String, IncomingMessage>()
     private val pendingSpreadsheetChoices = ConcurrentHashMap<String, PendingSpreadsheetChoice>()
+    private val inMemoryHistory = ConcurrentHashMap<String, ArrayDeque<MessageEntity>>()
+    private val lastGreetingTimestamps = ConcurrentHashMap<String, Long>()
+    @Volatile
+    private var greetingTimestampsLoaded = false
+
+    companion object {
+        private const val MAX_IN_MEMORY_HISTORY_PER_CONVERSATION = 20
+        private const val MAX_IN_MEMORY_CONVERSATIONS = 200
+        private const val RECENT_HISTORY_WINDOW = 12
+    }
+
+    private fun resolveConvKey(message: IncomingMessage): String {
+        return message.conversationId ?: message.senderName ?: "unknown"
+    }
+
+    internal fun recordInMemoryMessage(convKey: String, entity: MessageEntity) {
+        if (inMemoryHistory.size >= MAX_IN_MEMORY_CONVERSATIONS && !inMemoryHistory.containsKey(convKey)) {
+            val oldestKey = inMemoryHistory.entries
+                .minByOrNull { (_, queue) -> synchronized(queue) { queue.lastOrNull()?.timestamp ?: 0L } }
+                ?.key
+            if (oldestKey != null) {
+                inMemoryHistory.remove(oldestKey)
+            }
+        }
+        val queue = inMemoryHistory.getOrPut(convKey) { ArrayDeque() }
+        synchronized(queue) {
+            val isDup = queue.any {
+                it.direction == entity.direction &&
+                    it.text.trim() == entity.text.trim() &&
+                    kotlin.math.abs(it.timestamp - entity.timestamp) <= 2000L
+            }
+            if (!isDup) {
+                queue.addLast(entity)
+                while (queue.size > MAX_IN_MEMORY_HISTORY_PER_CONVERSATION) {
+                    queue.removeFirst()
+                }
+            }
+        }
+    }
+
+    internal fun getInMemoryHistorySnapshot(convKey: String): List<MessageEntity> {
+        val queue = inMemoryHistory[convKey] ?: return emptyList()
+        return synchronized(queue) { queue.toList() }
+    }
+
+    internal suspend fun buildRecentHistory(
+        convKey: String,
+        currentMessage: IncomingMessage? = null
+    ): List<MessageEntity> {
+        val dbMessages = try {
+            messageRepository.getMessagesForConversation(convKey).first()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val memMessages = getInMemoryHistorySnapshot(convKey)
+
+        val combined = LinkedHashMap<String, MessageEntity>()
+        (dbMessages + memMessages).forEach { msg ->
+            if (currentMessage != null && msg.direction == "INCOMING") {
+                val isCurrent = (!msg.externalId.isNullOrBlank() && msg.externalId == currentMessage.id) ||
+                    (msg.text.trim() == currentMessage.text.trim() &&
+                        kotlin.math.abs(msg.timestamp - currentMessage.timestamp) <= 2000L)
+                if (isCurrent) return@forEach
+            }
+            val dedupKey = "${msg.direction}|${msg.text.trim()}|${msg.timestamp / 3000L}"
+            combined[dedupKey] = msg
+        }
+
+        return combined.values
+            .sortedBy { it.timestamp }
+            .takeLast(RECENT_HISTORY_WINDOW)
+    }
+
+    private suspend fun loadRelevantOldMessages(
+        convKey: String,
+        message: IncomingMessage,
+        recentHistory: List<MessageEntity>,
+        shouldLogMessages: Boolean
+    ): List<MessageEntity> {
+        if (!shouldLogMessages) return emptyList()
+        val keywords = MessageRepository.extractSearchKeywords(message.text)
+        if (keywords.isEmpty()) return emptyList()
+
+        val excludeSet = buildSet {
+            recentHistory.forEach { add("${it.timestamp}|${it.direction}|${it.text}") }
+            add("${message.timestamp}|INCOMING|${message.text}")
+        }
+
+        return try {
+            messageRepository.searchMessages(
+                conversationKey = convKey,
+                keywords = keywords,
+                limit = 10,
+                excludeTimestampsAndTexts = excludeSet
+            )
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private suspend fun ensureGreetingTimestampsLoaded() {
+        if (greetingTimestampsLoaded) return
+        greetingTimestampsLoaded = true
+        try {
+            val saved = settingsRepository.getGreetingTimestampsSync()
+            saved.forEach { (k, v) -> lastGreetingTimestamps.putIfAbsent(k, v) }
+        } catch (_: Exception) {}
+    }
+
+    internal suspend fun shouldGreetContact(
+        convKey: String,
+        message: IncomingMessage,
+        settings: AiAssistantSettings,
+        priorHistory: List<MessageEntity>,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (message.isGroup || !settings.greetingEnabled) return false
+        ensureGreetingTimestampsLoaded()
+
+        val normalizedKey = convKey.trim().lowercase()
+        val inactivityMs = settings.greetingInactivityHours.coerceAtLeast(1) * 3_600_000L
+        val lastHistoryTs = priorHistory.maxOfOrNull { it.timestamp }
+        val isFirstOrInactive = (lastHistoryTs == null) || (nowMs - lastHistoryTs >= inactivityMs)
+        val lastGreetedTs = lastGreetingTimestamps[normalizedKey]
+        val wasGreetedRecently = lastGreetedTs != null && (nowMs - lastGreetedTs < inactivityMs)
+
+        return if (settings.greetOnlyOnFirstContact) {
+            isFirstOrInactive && !wasGreetedRecently
+        } else {
+            priorHistory.isEmpty() || (isFirstOrInactive && !wasGreetedRecently)
+        }
+    }
+
+    internal suspend fun recordGreetingSent(
+        convKey: String,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val normalizedKey = convKey.trim().lowercase()
+        lastGreetingTimestamps[normalizedKey] = nowMs
+        try {
+            settingsRepository.saveGreetingTimestamp(normalizedKey, nowMs)
+        } catch (_: Exception) {}
+    }
+
+    internal suspend fun applyGreetingIfNeeded(
+        aiText: String,
+        convKey: String,
+        message: IncomingMessage,
+        settings: AiAssistantSettings,
+        shouldGreet: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ): String {
+        if (!shouldGreet) return aiText
+        val readableFirstName = try {
+            aiReplyService?.resolveReadableFirstName(message, settings)
+        } catch (_: Exception) {
+            null
+        }
+        val greeting = VariableResolver.formatGreeting(
+            template = settings.greetingTemplate,
+            message = message,
+            assistantName = settings.assistantName,
+            ownerName = settings.ownerName,
+            resolvedFirstName = readableFirstName,
+            nowTimestamp = nowMs,
+            context = context
+        )
+        if (greeting.isBlank()) return aiText
+        recordGreetingSent(convKey, nowMs)
+        return "$greeting\n\n$aiText"
+    }
+
+    private suspend fun initiateHandoff(
+        message: IncomingMessage,
+        contactIdentifier: String,
+        convKey: String,
+        reason: HandoffReason,
+        aiSettings: AiAssistantSettings
+    ) {
+        val resolvedHandoffText = VariableResolver.resolve(
+            template = aiSettings.handoffMessage.ifBlank { AiAssistantSettings.DEFAULT_HANDOFF_MESSAGE },
+            message = message,
+            nowTimestamp = System.currentTimeMillis(),
+            context = context,
+            assistantName = aiSettings.assistantName,
+            ownerName = aiSettings.ownerName
+        )
+
+        val displayName = message.senderName?.trim()?.takeIf { it.isNotBlank() } ?: contactIdentifier
+        val session = handoffManager.startHandoff(
+            contactIdentifier = contactIdentifier,
+            displayName = displayName,
+            conversationKey = convKey,
+            reason = reason,
+            messageText = message.text,
+            nowMs = message.timestamp
+        )
+
+        messageRepository.logAction(
+            action = "HANDOFF_STARTED",
+            status = "AGUARDANDO_HUMANO",
+            messageId = message.id,
+            details = "Contato: $displayName | Motivo: ${reason.name} | Trecho: \"${session.lastMessageSnippet}\""
+        )
+
+        val handoffReply = Reply(
+            text = resolvedHandoffText,
+            delayMs = 800L
+        )
+        sendDirectReply(message, handoffReply, contactIdentifier, ruleId = null)
+
+        if (aiSettings.handoffNotifyOnTransfer && context != null) {
+            HandoffNotifier.notifyHandoffStarted(context, session)
+        }
+    }
+
+    suspend fun resumeHandoff(contactIdentifier: String): Boolean {
+        val removed = handoffManager.resumeBot(contactIdentifier)
+        if (context != null) {
+            HandoffNotifier.cancelNotification(context, removed?.contactIdentifier ?: contactIdentifier)
+        }
+        if (removed != null) {
+            messageRepository.logAction(
+                action = "HANDOFF_ENDED",
+                status = "RETOMADO",
+                details = "Atendimento humano encerrado; bot retomado para ${removed.displayName}."
+            )
+            return true
+        }
+        return false
+    }
 
     private fun handlePendingSpreadsheetChoice(
         contactIdentifier: String,
@@ -429,11 +666,28 @@ class MessageEngine(
                 return
             }
 
-            // 4. Persist incoming message (ONLY ONCE for non-duplicate messages)
+            // 4. Persist incoming message (ONLY ONCE for non-duplicate messages) e registra histórico em memória
             val shouldLogMessages = settingsRepository.isLogMessagesEnabled.first()
             if (shouldLogMessages) {
                 messageRepository.saveIncomingMessage(message)
             }
+
+            val convKey = resolveConvKey(message)
+            recordInMemoryMessage(
+                convKey,
+                MessageEntity(
+                    externalId = message.id,
+                    conversationId = convKey,
+                    senderName = message.senderName,
+                    senderPhone = message.senderPhone,
+                    text = message.text,
+                    direction = "INCOMING",
+                    timestamp = message.timestamp,
+                    processed = false,
+                    ruleId = null,
+                    isGroup = message.isGroup
+                )
+            )
 
             val audioBadge = if (message.transcribedFromAudio) " [🎙️ Áudio Transcrito]" else ""
             messageRepository.logAction(
@@ -461,6 +715,38 @@ class MessageEngine(
                 return
             }
 
+            val aiSettings = settingsRepository.getAiAssistantSettingsSync()
+
+            // 6.5 Verificação de transferência ativa para atendimento humano (pausa do bot nesta conversa)
+            if (!message.isGroup && aiSettings.handoffEnabled) {
+                val isPaused = handoffManager.isHandoffActive(
+                    contactIdentifier = contactIdentifier,
+                    autoResumeHours = aiSettings.handoffAutoResumeHours,
+                    nowMs = message.timestamp,
+                    onExpired = { expiredSession ->
+                        if (context != null) {
+                            HandoffNotifier.cancelNotification(context, expiredSession.contactIdentifier)
+                        }
+                        messageRepository.logAction(
+                            action = "HANDOFF_ENDED",
+                            status = "EXPIRADO",
+                            messageId = message.id,
+                            details = "Atendimento humano expirado automaticamente após ${aiSettings.handoffAutoResumeHours}h para ${expiredSession.displayName}."
+                        )
+                    }
+                )
+                if (isPaused) {
+                    handoffManager.recordPausedMessage(contactIdentifier, message.text, message.timestamp)
+                    messageRepository.logAction(
+                        action = "HANDOFF_MESSAGE_RECEIVED",
+                        status = "PAUSADO",
+                        messageId = message.id,
+                        details = "Atendimento humano ativo — mensagem de $contactIdentifier registrada sem resposta do bot: \"${message.text.take(120)}\""
+                    )
+                    return
+                }
+            }
+
             // 7. Rate limit: Max replies per contact
             val maxReplies = settingsRepository.maxRepliesPerHour.first()
             val windowMinutes = settingsRepository.limitWindowMinutes.first()
@@ -470,6 +756,24 @@ class MessageEngine(
                     status = "IGNORADA",
                     messageId = message.id,
                     details = "Limite atingido: máximo de $maxReplies respostas em $windowMinutes minutos para este contato."
+                )
+                return
+            }
+
+            // 7.1 Gatilho 1 de transferência: pedido explícito para falar com humano/responsável (antes das regras)
+            if (!message.isGroup && aiSettings.handoffEnabled &&
+                handoffManager.matchesExplicitHumanRequest(message.text, aiSettings)
+            ) {
+                cancelInactivityTimer(contactIdentifier)
+                codeFlowManager.clearSession(contactIdentifier)
+                menuSessionManager.clearSession(contactIdentifier)
+                pendingSpreadsheetChoices.remove(contactIdentifier)
+                initiateHandoff(
+                    message = message,
+                    contactIdentifier = contactIdentifier,
+                    convKey = convKey,
+                    reason = HandoffReason.PEDIDO_EXPLICITO,
+                    aiSettings = aiSettings
                 )
                 return
             }
@@ -655,24 +959,30 @@ class MessageEngine(
             val matchResult = ruleEngine.findMatchingRule(message, enabledRules)
 
             if (!matchResult.matched || matchResult.rule == null) {
-                val aiSettings = settingsRepository.getAiAssistantSettingsSync()
                 if (aiReplyService != null && aiSettings.autoReplyOnNoMatch && (!message.isGroup || aiSettings.replyInGroups)) {
-                    val convKey = message.conversationId ?: message.senderName ?: "unknown"
-                    val recentHistory = try {
-                        messageRepository.getMessagesForConversation(convKey).first().takeLast(8)
-                    } catch (_: Exception) {
-                        emptyList()
-                    }
+                    val recentHistory = buildRecentHistory(convKey, message)
+                    val relevantOldMessages = loadRelevantOldMessages(convKey, message, recentHistory, shouldLogMessages)
+                    val shouldGreet = shouldGreetContact(convKey, message, aiSettings, recentHistory, message.timestamp)
+
                     val aiResult = aiReplyService.generateAutoReply(
                         incomingMessage = message,
                         settings = aiSettings,
                         activeRules = enabledRules,
-                        recentHistory = recentHistory
+                        recentHistory = recentHistory,
+                        relevantOldMessages = relevantOldMessages,
+                        hasMessageLoggingEnabled = shouldLogMessages,
+                        greetingWillBePrepended = shouldGreet
                     )
                     if (aiResult.isSuccess) {
-                        val aiText = aiResult.getOrThrow()
+                        val finalAiText = applyGreetingIfNeeded(
+                            aiText = aiResult.getOrThrow(),
+                            convKey = convKey,
+                            message = message,
+                            settings = aiSettings,
+                            shouldGreet = shouldGreet
+                        )
                         val aiReply = Reply(
-                            text = aiText,
+                            text = finalAiText,
                             delayMs = Random.nextLong(1500L, 3001L)
                         )
                         messageRepository.logAction(
@@ -693,6 +1003,18 @@ class MessageEngine(
                             error = errMsg
                         )
                     }
+                }
+
+                // Gatilho 2 de transferência: nenhuma regra correspondeu e IA desativada ou falhou (apenas privadas)
+                if (!message.isGroup && aiSettings.handoffEnabled) {
+                    initiateHandoff(
+                        message = message,
+                        contactIdentifier = contactIdentifier,
+                        convKey = convKey,
+                        reason = HandoffReason.SEM_RESPOSTA,
+                        aiSettings = aiSettings
+                    )
+                    return
                 }
 
                 messageRepository.logAction(
@@ -733,7 +1055,6 @@ class MessageEngine(
             }
 
             // 9. Generate response
-            val aiSettings = settingsRepository.getAiAssistantSettingsSync()
             val isAiRule = rule.responseType.equals("AI", ignoreCase = true)
             val isTextRuleWithAi = rule.responseType.equals("TEXT", ignoreCase = true) &&
                 aiSettings.aiTriggersEnabled &&
@@ -751,18 +1072,18 @@ class MessageEngine(
                     )
                     return
                 }
-                val convKey = message.conversationId ?: message.senderName ?: "unknown"
-                val recentHistory = try {
-                    messageRepository.getMessagesForConversation(convKey).first().takeLast(8)
-                } catch (_: Exception) {
-                    emptyList()
-                }
+                val recentHistory = buildRecentHistory(convKey, message)
+                val relevantOldMessages = loadRelevantOldMessages(convKey, message, recentHistory, shouldLogMessages)
+                val shouldGreet = shouldGreetContact(convKey, message, aiSettings, recentHistory, message.timestamp)
+
                 val resolvedInstruction = if (rule.responseText.isNotBlank()) {
                     VariableResolver.resolve(
                         template = rule.responseText,
                         message = message,
                         nowTimestamp = System.currentTimeMillis(),
-                        context = context
+                        context = context,
+                        assistantName = aiSettings.assistantName,
+                        ownerName = aiSettings.ownerName
                     )
                 } else {
                     ""
@@ -775,10 +1096,20 @@ class MessageEngine(
                     settings = aiSettings,
                     activeRules = enabledRules,
                     recentHistory = recentHistory,
-                    isEnhanceTextMode = false
+                    isEnhanceTextMode = false,
+                    relevantOldMessages = relevantOldMessages,
+                    hasMessageLoggingEnabled = shouldLogMessages,
+                    greetingWillBePrepended = shouldGreet
                 )
                 if (aiResult.isSuccess) {
                     val delayMs = responseEngine.calculateDelaySeconds(rule.delayMin, rule.delayMax) * 1000L
+                    val finalAiText = applyGreetingIfNeeded(
+                        aiText = aiResult.getOrThrow(),
+                        convKey = convKey,
+                        message = message,
+                        settings = aiSettings,
+                        shouldGreet = shouldGreet
+                    )
                     messageRepository.logAction(
                         action = "AI_RULE_REPLY_GENERATED",
                         status = "SUCESSO",
@@ -786,7 +1117,7 @@ class MessageEngine(
                         ruleId = rule.id,
                         details = "Resposta gerada com IA (Gemini) pelo gatilho \"${matchResult.matchedPattern}\" da regra \"${rule.name}\"."
                     )
-                    Reply(text = aiResult.getOrThrow(), delayMs = delayMs)
+                    Reply(text = finalAiText, delayMs = delayMs)
                 } else {
                     val errMsg = aiResult.exceptionOrNull()?.localizedMessage ?: "Erro desconhecido na IA"
                     messageRepository.logAction(
@@ -814,12 +1145,9 @@ class MessageEngine(
                 if (baseReply.pendingDisambiguationCandidates.isNotEmpty()) {
                     baseReply
                 } else {
-                    val convKey = message.conversationId ?: message.senderName ?: "unknown"
-                    val recentHistory = try {
-                        messageRepository.getMessagesForConversation(convKey).first().takeLast(8)
-                    } catch (_: Exception) {
-                        emptyList()
-                    }
+                    val recentHistory = buildRecentHistory(convKey, message)
+                    val relevantOldMessages = loadRelevantOldMessages(convKey, message, recentHistory, shouldLogMessages)
+                    val shouldGreet = shouldGreetContact(convKey, message, aiSettings, recentHistory, message.timestamp)
                     val aiResult = aiReplyService!!.generateTriggeredReply(
                         incomingMessage = message,
                         matchedRule = rule,
@@ -828,9 +1156,19 @@ class MessageEngine(
                         settings = aiSettings,
                         activeRules = enabledRules,
                         recentHistory = recentHistory,
-                        isEnhanceTextMode = true
+                        isEnhanceTextMode = true,
+                        relevantOldMessages = relevantOldMessages,
+                        hasMessageLoggingEnabled = shouldLogMessages,
+                        greetingWillBePrepended = shouldGreet
                     )
                     if (aiResult.isSuccess) {
+                        val finalAiText = applyGreetingIfNeeded(
+                            aiText = aiResult.getOrThrow(),
+                            convKey = convKey,
+                            message = message,
+                            settings = aiSettings,
+                            shouldGreet = shouldGreet
+                        )
                         messageRepository.logAction(
                             action = "AI_RULE_REPLY_GENERATED",
                             status = "SUCESSO",
@@ -838,7 +1176,7 @@ class MessageEngine(
                             ruleId = rule.id,
                             details = "Resposta de texto adaptada com IA (Gemini) para a regra \"${rule.name}\"."
                         )
-                        baseReply.copy(text = aiResult.getOrThrow())
+                        baseReply.copy(text = finalAiText)
                     } else {
                         baseReply
                     }
@@ -868,6 +1206,22 @@ class MessageEngine(
                     is SendResult.Success -> {
                         antiLoopEngine.recordSentReply(reply.text)
                         antiLoopEngine.recordReplySentToContact(contactIdentifier)
+
+                        recordInMemoryMessage(
+                            convKey,
+                            MessageEntity(
+                                externalId = null,
+                                conversationId = convKey,
+                                senderName = "WhatsBot",
+                                senderPhone = null,
+                                text = reply.text,
+                                direction = "OUTGOING",
+                                timestamp = System.currentTimeMillis(),
+                                processed = true,
+                                ruleId = rule.id,
+                                isGroup = message.isGroup
+                            )
+                        )
 
                         val shouldLogReplies = settingsRepository.isLogRepliesEnabled.first()
                         if (shouldLogReplies) {
@@ -931,6 +1285,23 @@ class MessageEngine(
                 is SendResult.Success -> {
                     antiLoopEngine.recordSentReply(reply.text)
                     antiLoopEngine.recordReplySentToContact(contactIdentifier)
+
+                    val convKey = resolveConvKey(message)
+                    recordInMemoryMessage(
+                        convKey,
+                        MessageEntity(
+                            externalId = null,
+                            conversationId = convKey,
+                            senderName = "WhatsBot",
+                            senderPhone = null,
+                            text = reply.text,
+                            direction = "OUTGOING",
+                            timestamp = System.currentTimeMillis(),
+                            processed = true,
+                            ruleId = ruleId ?: 0L,
+                            isGroup = message.isGroup
+                        )
+                    )
 
                     val shouldLogReplies = settingsRepository.isLogRepliesEnabled.first()
                     if (shouldLogReplies) {
@@ -1148,17 +1519,17 @@ class MessageEngine(
         if (!matchResult.matched || matchResult.rule == null) {
             val aiSettings = settingsRepository.getAiAssistantSettingsSync()
             if (aiReplyService != null && aiSettings.autoReplyOnNoMatch && (!message.isGroup || aiSettings.replyInGroups)) {
-                val convKey = message.conversationId ?: message.senderName ?: "unknown"
-                val recentHistory = try {
-                    messageRepository.getMessagesForConversation(convKey).first().takeLast(8)
-                } catch (_: Exception) {
-                    emptyList()
-                }
+                val convKey = resolveConvKey(message)
+                val shouldLogMessages = settingsRepository.isLogMessagesEnabled.first()
+                val recentHistory = buildRecentHistory(convKey, message)
+                val relevantOldMessages = loadRelevantOldMessages(convKey, message, recentHistory, shouldLogMessages)
                 val aiResult = aiReplyService.generateAutoReply(
                     incomingMessage = message,
                     settings = aiSettings,
                     activeRules = rules,
-                    recentHistory = recentHistory
+                    recentHistory = recentHistory,
+                    relevantOldMessages = relevantOldMessages,
+                    hasMessageLoggingEnabled = shouldLogMessages
                 )
                 val audioNote = if (isAudioTranscribed) " (Transcreveu áudio: \"$transcribedText\")" else ""
                 if (aiResult.isSuccess) {
@@ -1226,12 +1597,8 @@ class MessageEngine(
                     transcribedText = transcribedText
                 )
             }
-            val convKey = message.conversationId ?: message.senderName ?: "unknown"
-            val recentHistory = try {
-                messageRepository.getMessagesForConversation(convKey).first().takeLast(8)
-            } catch (_: Exception) {
-                emptyList()
-            }
+            val convKey = resolveConvKey(message)
+            val recentHistory = buildRecentHistory(convKey, message)
             val resolvedInstruction = if (matchedRule.responseText.isNotBlank()) {
                 VariableResolver.resolve(
                     template = matchedRule.responseText,
@@ -1294,12 +1661,8 @@ class MessageEngine(
             if (baseReply.pendingDisambiguationCandidates.isNotEmpty()) {
                 baseReply
             } else {
-                val convKey = message.conversationId ?: message.senderName ?: "unknown"
-                val recentHistory = try {
-                    messageRepository.getMessagesForConversation(convKey).first().takeLast(8)
-                } catch (_: Exception) {
-                    emptyList()
-                }
+                val convKey = resolveConvKey(message)
+                val recentHistory = buildRecentHistory(convKey, message)
                 val aiResult = aiReplyService!!.generateTriggeredReply(
                     incomingMessage = message,
                     matchedRule = matchedRule,

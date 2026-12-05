@@ -91,6 +91,14 @@ class AiReplyService {
         return PersonNameInfo(fullName = cleaned, firstName = first, hasReadableName = true)
     }
 
+    suspend fun resolveReadableFirstName(
+        incomingMessage: IncomingMessage,
+        settings: AiAssistantSettings
+    ): String? {
+        val info = resolveEffectivePersonName(incomingMessage, settings)
+        return if (info.hasReadableName && info.firstName.isNotBlank()) info.firstName else null
+    }
+
     private suspend fun resolveEffectivePersonName(
         incomingMessage: IncomingMessage,
         settings: AiAssistantSettings
@@ -217,21 +225,46 @@ class AiReplyService {
         }
     }
 
-    private suspend fun buildAutoReplyPrompt(
+    internal suspend fun buildAutoReplyPrompt(
         incomingMessage: IncomingMessage,
         settings: AiAssistantSettings,
         activeRules: List<AutomationRule>,
-        recentHistory: List<MessageEntity>
+        recentHistory: List<MessageEntity>,
+        relevantOldMessages: List<MessageEntity> = emptyList(),
+        hasMessageLoggingEnabled: Boolean = true,
+        greetingWillBePrepended: Boolean = false
     ): String {
         val personInfo = resolveEffectivePersonName(incomingMessage, settings)
         val effectiveSenderLabel = if (personInfo.hasReadableName) personInfo.fullName else (incomingMessage.senderName ?: "Contato")
+        val personLineLabel = if (personInfo.hasReadableName) personInfo.firstName else (incomingMessage.senderName ?: "Contato")
 
-        val historyBlock = recentHistory
-            .takeLast(8)
-            .joinToString("\n") { msg ->
-                val role = if (msg.direction == "OUTGOING") "WhatsBot" else (msg.senderName ?: effectiveSenderLabel)
-                "$role: ${msg.text.take(300)}"
+        val sanitizedHistory = recentHistory
+            .filterNot { msg ->
+                msg.direction == "INCOMING" &&
+                    msg.text.trim() == incomingMessage.text.trim() &&
+                    kotlin.math.abs(msg.timestamp - incomingMessage.timestamp) <= 2000L
             }
+            .sortedBy { it.timestamp }
+            .takeLast(12)
+
+        val historyBlock = sanitizedHistory.joinToString("\n") { msg ->
+            val role = if (msg.direction == "OUTGOING") "WhatsBot" else personLineLabel
+            "$role: ${msg.text.take(300)}"
+        }
+
+        val oldMessagesBlock = if (relevantOldMessages.isNotEmpty()) {
+            val dateFmt = java.text.SimpleDateFormat("dd/MM/yyyy HH:mm", java.util.Locale.getDefault())
+            relevantOldMessages
+                .sortedBy { it.timestamp }
+                .take(10)
+                .joinToString("\n") { msg ->
+                    val role = if (msg.direction == "OUTGOING") "WhatsBot" else personLineLabel
+                    val dateStr = dateFmt.format(java.util.Date(msg.timestamp))
+                    "- [$dateStr] $role: ${msg.text.take(300)}"
+                }
+        } else {
+            ""
+        }
 
         val rulesBlock = if (settings.includeRulesContext) {
             buildRulesKnowledgeSummary(activeRules)
@@ -243,10 +276,14 @@ class AiReplyService {
             settings = settings,
             messageText = incomingMessage.text,
             senderName = effectiveSenderLabel,
-            recentHistory = recentHistory
+            recentHistory = sanitizedHistory
         )
 
+        val assistantDisplay = settings.assistantName.trim().ifBlank { AiAssistantSettings.DEFAULT_ASSISTANT_NAME }
+        val ownerDisplay = settings.ownerName.trim().ifBlank { AiAssistantSettings.DEFAULT_OWNER_NAME }
+
         return buildString {
+            appendLine("Identidade configurada: você se chama $assistantDisplay e é assistente virtual de $ownerDisplay.")
             appendLine("Instruções configuradas pelo administrador:")
             appendLine(settings.systemPrompt.ifBlank { AiAssistantSettings.DEFAULT_SYSTEM_PROMPT })
             appendLine()
@@ -259,10 +296,26 @@ class AiReplyService {
                 appendLine()
                 appendLine(rulesBlock)
             }
+            if (oldMessagesBlock.isNotBlank()) {
+                appendLine()
+                appendLine("Mensagens antigas relevantes desta conversa:")
+                appendLine(oldMessagesBlock)
+            } else if (!hasMessageLoggingEnabled) {
+                appendLine()
+                appendLine("Memória de longo prazo: não há mensagens antigas salvas nesta conversa (registro de mensagens desativado). Não invente fatos de conversas anteriores.")
+            }
             if (historyBlock.isNotBlank()) {
                 appendLine()
                 appendLine("Histórico recente da conversa:")
                 appendLine(historyBlock)
+            } else {
+                appendLine()
+                appendLine("Status da conversa: PRIMEIRA MENSAGEM desta conversa (histórico vazio).")
+                if (greetingWillBePrepended) {
+                    appendLine("Observação de saudação: Uma saudação de boas-vindas com a apresentação de $assistantDisplay já será adicionada antes da sua resposta; vá direto ao ponto sem repetir \"Olá\" ou se reapresentar.")
+                } else {
+                    appendLine("Como é o primeiro contato, apresente-se naturalmente como $assistantDisplay, assistente virtual de $ownerDisplay, sem chamar a pessoa de \"cliente\".")
+                }
             }
             appendLine()
             appendLine("Dados da pessoa que enviou a mensagem:")
@@ -289,13 +342,19 @@ class AiReplyService {
         incomingMessage: IncomingMessage,
         settings: AiAssistantSettings,
         activeRules: List<AutomationRule>,
-        recentHistory: List<MessageEntity>
+        recentHistory: List<MessageEntity>,
+        relevantOldMessages: List<MessageEntity> = emptyList(),
+        hasMessageLoggingEnabled: Boolean = true,
+        greetingWillBePrepended: Boolean = false
     ): Result<String> {
         val prompt = buildAutoReplyPrompt(
             incomingMessage = incomingMessage,
             settings = settings,
             activeRules = activeRules,
-            recentHistory = recentHistory
+            recentHistory = recentHistory,
+            relevantOldMessages = relevantOldMessages,
+            hasMessageLoggingEnabled = hasMessageLoggingEnabled,
+            greetingWillBePrepended = greetingWillBePrepended
         )
         return try {
             val fullText = runWithFallback { model ->
@@ -341,17 +400,42 @@ class AiReplyService {
         settings: AiAssistantSettings,
         activeRules: List<AutomationRule>,
         recentHistory: List<MessageEntity>,
-        isEnhanceTextMode: Boolean = false
+        isEnhanceTextMode: Boolean = false,
+        relevantOldMessages: List<MessageEntity> = emptyList(),
+        hasMessageLoggingEnabled: Boolean = true,
+        greetingWillBePrepended: Boolean = false
     ): Result<String> {
         val personInfo = resolveEffectivePersonName(incomingMessage, settings)
         val effectiveSenderLabel = if (personInfo.hasReadableName) personInfo.fullName else (incomingMessage.senderName ?: "Contato")
+        val personLineLabel = if (personInfo.hasReadableName) personInfo.firstName else (incomingMessage.senderName ?: "Contato")
 
-        val historyBlock = recentHistory
-            .takeLast(8)
-            .joinToString("\n") { msg ->
-                val role = if (msg.direction == "OUTGOING") "WhatsBot" else (msg.senderName ?: effectiveSenderLabel)
-                "$role: ${msg.text.take(300)}"
+        val sanitizedHistory = recentHistory
+            .filterNot { msg ->
+                msg.direction == "INCOMING" &&
+                    msg.text.trim() == incomingMessage.text.trim() &&
+                    kotlin.math.abs(msg.timestamp - incomingMessage.timestamp) <= 2000L
             }
+            .sortedBy { it.timestamp }
+            .takeLast(12)
+
+        val historyBlock = sanitizedHistory.joinToString("\n") { msg ->
+            val role = if (msg.direction == "OUTGOING") "WhatsBot" else personLineLabel
+            "$role: ${msg.text.take(300)}"
+        }
+
+        val oldMessagesBlock = if (relevantOldMessages.isNotEmpty()) {
+            val dateFmt = java.text.SimpleDateFormat("dd/MM/yyyy HH:mm", java.util.Locale.getDefault())
+            relevantOldMessages
+                .sortedBy { it.timestamp }
+                .take(10)
+                .joinToString("\n") { msg ->
+                    val role = if (msg.direction == "OUTGOING") "WhatsBot" else personLineLabel
+                    val dateStr = dateFmt.format(java.util.Date(msg.timestamp))
+                    "- [$dateStr] $role: ${msg.text.take(300)}"
+                }
+        } else {
+            ""
+        }
 
         val rulesBlock = if (settings.includeRulesContext) {
             buildRulesKnowledgeSummary(activeRules)
@@ -363,10 +447,14 @@ class AiReplyService {
             settings = settings,
             messageText = incomingMessage.text,
             senderName = effectiveSenderLabel,
-            recentHistory = recentHistory
+            recentHistory = sanitizedHistory
         )
 
+        val assistantDisplay = settings.assistantName.trim().ifBlank { AiAssistantSettings.DEFAULT_ASSISTANT_NAME }
+        val ownerDisplay = settings.ownerName.trim().ifBlank { AiAssistantSettings.DEFAULT_OWNER_NAME }
+
         val prompt = buildString {
+            appendLine("Identidade configurada: você se chama $assistantDisplay e é assistente virtual de $ownerDisplay.")
             appendLine("Instruções gerais do assistente:")
             appendLine(settings.systemPrompt.ifBlank { AiAssistantSettings.DEFAULT_SYSTEM_PROMPT })
             appendLine()
@@ -401,10 +489,24 @@ class AiReplyService {
                 appendLine()
                 appendLine(rulesBlock)
             }
+            if (oldMessagesBlock.isNotBlank()) {
+                appendLine()
+                appendLine("Mensagens antigas relevantes desta conversa:")
+                appendLine(oldMessagesBlock)
+            } else if (!hasMessageLoggingEnabled) {
+                appendLine()
+                appendLine("Memória de longo prazo: não há mensagens antigas salvas nesta conversa (registro de mensagens desativado). Não invente fatos de conversas anteriores.")
+            }
             if (historyBlock.isNotBlank()) {
                 appendLine()
                 appendLine("Histórico recente da conversa:")
                 appendLine(historyBlock)
+            } else {
+                appendLine()
+                appendLine("Status da conversa: PRIMEIRA MENSAGEM desta conversa (histórico vazio).")
+                if (greetingWillBePrepended) {
+                    appendLine("Observação de saudação: Uma saudação inicial já será adicionada antes da sua resposta; vá direto ao conteúdo sem repetir apresentação.")
+                }
             }
             appendLine()
             appendLine("Dados da pessoa que enviou a mensagem:")

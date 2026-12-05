@@ -599,18 +599,8 @@ fun SettingsScreen(
                 onVerifySpreadsheets = { urls ->
                     viewModel.verifyAiKnowledgeSpreadsheets(urls)
                 },
-                onSaveSettings = { triggersEnabled, enhanceText, autoReply, includeRules, replyGroups, tone, prompt, signature, spreadsheetUrls ->
-                    viewModel.saveAiAssistantSettings(
-                        aiTriggersEnabled = triggersEnabled,
-                        enhanceTextRulesWithAi = enhanceText,
-                        autoReplyOnNoMatch = autoReply,
-                        includeRulesContext = includeRules,
-                        replyInGroups = replyGroups,
-                        tone = tone,
-                        systemPrompt = prompt,
-                        addAiSignature = signature,
-                        knowledgeSpreadsheetUrls = spreadsheetUrls
-                    )
+                onSaveSettings = { updatedSettings ->
+                    viewModel.saveAiAssistantSettings(updatedSettings)
                     scope.launch {
                         snackbarHostState.showSnackbar("Configurações da IA salvas!")
                     }

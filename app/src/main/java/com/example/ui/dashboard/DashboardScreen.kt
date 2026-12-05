@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Rule
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SupportAgent
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -90,9 +91,11 @@ fun DashboardScreen(
     val isPermissionGranted by viewModel.isPermissionGranted.collectAsStateWithLifecycle()
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
     val aiAssistantSettings by viewModel.aiAssistantSettings.collectAsStateWithLifecycle()
+    val activeHandoffs by viewModel.activeHandoffs.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) {
         viewModel.refreshPermissionState()
+        viewModel.refreshHandoffs()
     }
 
     Scaffold(
@@ -227,6 +230,69 @@ fun DashboardScreen(
                         isServiceActive = isServiceConnected,
                         isPermissionGranted = isPermissionGranted
                     )
+                }
+            }
+
+            if (activeHandoffs.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("dashboard_handoff_alert_card"),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = Color(0xFFFFFBEB)
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.SupportAgent,
+                                contentDescription = null,
+                                tint = Color(0xFFD97706),
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (activeHandoffs.size == 1) {
+                                        "1 conversa aguarda atendimento humano"
+                                    } else {
+                                        "${activeHandoffs.size} conversas aguardam atendimento humano"
+                                    },
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp,
+                                    color = Color(0xFF92400E)
+                                )
+                                val namesPreview = activeHandoffs.take(3).joinToString(", ") { it.displayName }
+                                Text(
+                                    text = "Contatos: $namesPreview",
+                                    fontSize = 12.sp,
+                                    color = Color(0xFF78350F)
+                                )
+                            }
+                        }
+
+                        Button(
+                            onClick = onNavigateToConversations,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(44.dp)
+                                .testTag("dashboard_open_handoffs_button"),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFFD97706),
+                                contentColor = Color.White
+                            )
+                        ) {
+                            Text("VER EM CONVERSAS", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    }
                 }
             }
 

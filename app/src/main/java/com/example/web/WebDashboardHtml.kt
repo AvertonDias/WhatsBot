@@ -996,6 +996,15 @@ object WebDashboardHtml {
                 </div>
             </div>
 
+            <!-- ATENDIMENTO HUMANO PENDENTE -->
+            <div class="card" id="web-handoffs-card" style="display: none; border-color: #F59E0B; background: #FFFBEB;">
+                <div class="card-header-row" style="border-bottom-color: #FDE68A;">
+                    <div class="card-title" style="color: #92400E;">🙋 Precisam de você (Atendimento Humano)</div>
+                    <span class="card-title-badge" id="web-handoffs-count" style="background: #FDE68A; color: #92400E;">0</span>
+                </div>
+                <div id="web-handoffs-list"></div>
+            </div>
+
             <!-- 2 LIST TABLES -->
             <div class="split-grid-2">
                 <!-- LISTA INDIVIDUAL -->
@@ -1624,6 +1633,104 @@ object WebDashboardHtml {
                             <small style="color: var(--text-muted); font-size: 11px;">A IA sempre usa o nome real da pessoa e nunca chama ninguém de "cliente".</small>
                         </div>
 
+                        <!-- IDENTIDADE PERSONALIZÁVEL -->
+                        <div class="form-section-title">🪪 Identidade e Nomes Personalizáveis</div>
+                        <div class="sub-config-card" style="margin-bottom: 16px;">
+                            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+                                <div class="form-group" style="margin-bottom: 0;">
+                                    <label class="form-label" for="ai-assistant-name">Nome da Assistente</label>
+                                    <input type="text" id="ai-assistant-name" class="form-control" value="Alice" placeholder="Ex: Alice">
+                                </div>
+                                <div class="form-group" style="margin-bottom: 0;">
+                                    <label class="form-label" for="ai-owner-name">Nome do Responsável</label>
+                                    <input type="text" id="ai-owner-name" class="form-control" value="Ton" placeholder="Ex: Ton">
+                                </div>
+                            </div>
+                            <small style="color: var(--text-muted); font-size: 11px; display: block; margin-top: 6px;">
+                                Preenchidos automaticamente em #Nome_Assistente e #Nome_Responsavel.
+                            </small>
+                        </div>
+
+                        <!-- SAUDAÇÃO NO PRIMEIRO CONTATO -->
+                        <div class="form-section-title">👋 Saudação no Primeiro Contato</div>
+                        <div class="sub-config-card" style="margin-bottom: 16px; display: flex; flex-direction: column; gap: 10px;">
+                            <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
+                                <div>
+                                    <div style="font-weight: 700; font-size: 13px;">Enviar saudação automática</div>
+                                    <div style="font-size: 12px; color: var(--text-muted);">Apresenta a assistente antes da 1ª resposta da IA em conversas individuais.</div>
+                                </div>
+                                <label class="switch">
+                                    <input type="checkbox" id="ai-greeting-enabled" checked>
+                                    <span class="slider"></span>
+                                </label>
+                            </div>
+                            <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--card-border); padding-top: 8px;">
+                                <div>
+                                    <div style="font-weight: 700; font-size: 13px;">Apenas no 1º contato / após inatividade</div>
+                                    <div style="font-size: 12px; color: var(--text-muted);">Não repete a saudação em mensagens consecutivas.</div>
+                                </div>
+                                <label class="switch">
+                                    <input type="checkbox" id="ai-greeting-first-contact" checked>
+                                    <span class="slider"></span>
+                                </label>
+                            </div>
+                            <div class="form-group" style="margin-bottom: 0; border-top: 1px solid var(--card-border); padding-top: 8px;">
+                                <label class="form-label" for="ai-greeting-inactivity-hours">Reenviar saudação após (horas sem conversa)</label>
+                                <input type="number" id="ai-greeting-inactivity-hours" class="form-control" min="1" max="720" value="24">
+                            </div>
+                            <div class="form-group" style="margin-bottom: 0;">
+                                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                                    <label class="form-label" for="ai-greeting-template" style="margin-bottom: 0;">Texto da saudação</label>
+                                    <button type="button" class="btn btn-sm btn-clear" onclick="resetAiDefaultGreeting()">Restaurar padrão</button>
+                                </div>
+                                <textarea id="ai-greeting-template" class="form-control form-textarea" style="min-height: 86px;"></textarea>
+                                <small style="color: var(--text-muted); font-size: 11px;">Variáveis: #Primeiro_Nome, #Nome_Assistente, #Nome_Responsavel</small>
+                            </div>
+                        </div>
+
+                        <!-- TRANSFERÊNCIA PARA ATENDIMENTO HUMANO -->
+                        <div class="form-section-title">🙋 Transferência para Atendimento Humano</div>
+                        <div class="sub-config-card" style="margin-bottom: 16px; display: flex; flex-direction: column; gap: 10px;">
+                            <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
+                                <div>
+                                    <div style="font-weight: 700; font-size: 13px;">Transferir quando não souber ou pedirem</div>
+                                    <div style="font-size: 12px; color: var(--text-muted);">Pausa o bot nesta conversa e avisa o responsável.</div>
+                                </div>
+                                <label class="switch">
+                                    <input type="checkbox" id="ai-handoff-enabled" checked>
+                                    <span class="slider"></span>
+                                </label>
+                            </div>
+                            <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--card-border); padding-top: 8px;">
+                                <div>
+                                    <div style="font-weight: 700; font-size: 13px;">Notificar no celular ao transferir</div>
+                                    <div style="font-size: 12px; color: var(--text-muted);">Envia notificação local com o nome e trecho da conversa.</div>
+                                </div>
+                                <label class="switch">
+                                    <input type="checkbox" id="ai-handoff-notify" checked>
+                                    <span class="slider"></span>
+                                </label>
+                            </div>
+                            <div class="form-group" style="margin-bottom: 0; border-top: 1px solid var(--card-border); padding-top: 8px;">
+                                <label class="form-label" for="ai-handoff-auto-resume-hours">Retomar bot automaticamente após (horas)</label>
+                                <input type="number" id="ai-handoff-auto-resume-hours" class="form-control" min="1" max="720" value="24">
+                            </div>
+                            <div class="form-group" style="margin-bottom: 0;">
+                                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                                    <label class="form-label" for="ai-handoff-message" style="margin-bottom: 0;">Mensagem ao transferir</label>
+                                    <button type="button" class="btn btn-sm btn-clear" onclick="resetAiDefaultHandoffMessage()">Restaurar padrão</button>
+                                </div>
+                                <textarea id="ai-handoff-message" class="form-control form-textarea" style="min-height: 68px;"></textarea>
+                            </div>
+                            <div class="form-group" style="margin-bottom: 0;">
+                                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                                    <label class="form-label" for="ai-handoff-keywords" style="margin-bottom: 0;">Frases de pedido humano (1 por linha)</label>
+                                    <button type="button" class="btn btn-sm btn-clear" onclick="resetAiDefaultHandoffKeywords()">Restaurar padrão</button>
+                                </div>
+                                <textarea id="ai-handoff-keywords" class="form-control form-textarea" style="min-height: 92px;"></textarea>
+                            </div>
+                        </div>
+
                         <!-- TRANSCRIÇÃO DE ÁUDIOS -->
                         <div class="form-section-title">🎙️ Transcrição de Áudios e Mensagens de Voz (IA)</div>
                         <div class="sub-config-card" style="margin-bottom: 16px;">
@@ -2046,8 +2153,69 @@ object WebDashboardHtml {
                 } else {
                     grpTbody.innerHTML = '<tr><td colspan="3" class="empty-table-msg">Nenhuma mensagem em grupo registrada ainda.</td></tr>';
                 }
+
+                loadHandoffsWeb();
             } catch (e) {
                 console.error('Erro ao carregar estatísticas:', e);
+            }
+        }
+
+        async function loadHandoffsWeb() {
+            const card = document.getElementById('web-handoffs-card');
+            const listEl = document.getElementById('web-handoffs-list');
+            const countEl = document.getElementById('web-handoffs-count');
+            if (!card || !listEl || !countEl) return;
+            try {
+                const res = await fetch('/api/handoffs', {
+                    headers: { 'X-Auth-Token': authToken }
+                });
+                if (!res.ok) return;
+                const items = await res.json();
+                if (!Array.isArray(items) || items.length === 0) {
+                    card.style.display = 'none';
+                    listEl.innerHTML = '';
+                    return;
+                }
+                card.style.display = 'block';
+                countEl.textContent = items.length + (items.length === 1 ? ' conversa' : ' conversas');
+                listEl.innerHTML = items.map(h => `
+                    <div class="item-card" style="background: #FFFFFF; border-color: #FDE68A; margin-bottom: 10px;">
+                        <div class="item-header-row">
+                            <div>
+                                <div style="font-weight: 800; font-size: 14px; color: #1F2937;">${'$'}{escapeHtml(h.displayName)}</div>
+                                <div style="font-size: 11px; color: #92400E; font-weight: 700; margin-top: 2px;">${'$'}{escapeHtml(h.reasonLabel || '')} • ${'$'}{escapeHtml(h.timeFormatted || '')}</div>
+                                <div style="font-size: 13px; color: #4B5563; margin-top: 4px;">"${'$'}{escapeHtml(h.lastMessageSnippet || '')}"</div>
+                            </div>
+                            <button type="button" class="btn btn-sm" style="background: #D97706;" onclick="resumeHandoffFromWeb('${'$'}{escapeHtml(h.contactIdentifier).replace(/'/g, "\\'")}')">
+                                ▶ Retomar bot
+                            </button>
+                        </div>
+                    </div>
+                `).join('');
+            } catch (e) {
+                console.error('Erro ao carregar atendimentos pendentes:', e);
+            }
+        }
+
+        async function resumeHandoffFromWeb(contactIdentifier) {
+            try {
+                const res = await fetch('/api/handoffs/resume', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-Auth-Token': authToken
+                    },
+                    body: JSON.stringify({ contactIdentifier: contactIdentifier })
+                });
+                const data = await res.json();
+                if (data.success) {
+                    showToast('Bot retomado para ' + contactIdentifier + '!');
+                    loadHandoffsWeb();
+                } else {
+                    showToast(data.error || 'Não foi possível retomar o bot', false);
+                }
+            } catch (e) {
+                showToast('Falha ao retomar bot', false);
             }
         }
 
@@ -2901,6 +3069,9 @@ object WebDashboardHtml {
         let aiSpreadsheetStatusesCache = {};
         let aiSpreadsheetNamesCache = {};
         let aiDefaultPromptCache = '';
+        let aiDefaultGreetingCache = '';
+        let aiDefaultHandoffMessageCache = '';
+        let aiDefaultHandoffKeywordsCache = [];
 
         function mergePendingAiSpreadsheets() {
             const inputEl = document.getElementById('ai-spreadsheet-input');
@@ -3001,6 +3172,24 @@ object WebDashboardHtml {
                 aiDefaultPromptCache = data.defaultSystemPrompt || '';
                 document.getElementById('ai-system-prompt').value = data.systemPrompt || aiDefaultPromptCache;
 
+                document.getElementById('ai-assistant-name').value = data.assistantName || data.defaultAssistantName || 'Alice';
+                document.getElementById('ai-owner-name').value = data.ownerName || data.defaultOwnerName || 'Ton';
+
+                aiDefaultGreetingCache = data.defaultGreetingTemplate || '';
+                document.getElementById('ai-greeting-enabled').checked = data.greetingEnabled !== false;
+                document.getElementById('ai-greeting-first-contact').checked = data.greetOnlyOnFirstContact !== false;
+                document.getElementById('ai-greeting-inactivity-hours').value = data.greetingInactivityHours || 24;
+                document.getElementById('ai-greeting-template').value = data.greetingTemplate || aiDefaultGreetingCache;
+
+                aiDefaultHandoffMessageCache = data.defaultHandoffMessage || '';
+                aiDefaultHandoffKeywordsCache = Array.isArray(data.defaultHandoffKeywords) ? data.defaultHandoffKeywords : [];
+                document.getElementById('ai-handoff-enabled').checked = data.handoffEnabled !== false;
+                document.getElementById('ai-handoff-notify').checked = data.handoffNotifyOnTransfer !== false;
+                document.getElementById('ai-handoff-auto-resume-hours').value = data.handoffAutoResumeHours || 24;
+                document.getElementById('ai-handoff-message').value = data.handoffMessage || aiDefaultHandoffMessageCache;
+                const kwList = Array.isArray(data.handoffHumanKeywords) ? data.handoffHumanKeywords : aiDefaultHandoffKeywordsCache;
+                document.getElementById('ai-handoff-keywords').value = kwList.join('\n');
+
                 document.getElementById('ai-audio-transcription-enabled').checked = data.audioTranscriptionEnabled !== false;
                 document.getElementById('ai-audio-transcription-lang').value = data.audioTranscriptionLanguage || 'Português (Brasil)';
 
@@ -3022,9 +3211,35 @@ object WebDashboardHtml {
             }
         }
 
+        function resetAiDefaultGreeting() {
+            if (aiDefaultGreetingCache) {
+                document.getElementById('ai-greeting-template').value = aiDefaultGreetingCache;
+                showToast('Saudação padrão restaurada (clique em Salvar para aplicar)');
+            }
+        }
+
+        function resetAiDefaultHandoffMessage() {
+            if (aiDefaultHandoffMessageCache) {
+                document.getElementById('ai-handoff-message').value = aiDefaultHandoffMessageCache;
+                showToast('Mensagem de transferência restaurada (clique em Salvar para aplicar)');
+            }
+        }
+
+        function resetAiDefaultHandoffKeywords() {
+            if (aiDefaultHandoffKeywordsCache && aiDefaultHandoffKeywordsCache.length > 0) {
+                document.getElementById('ai-handoff-keywords').value = aiDefaultHandoffKeywordsCache.join('\n');
+                showToast('Frases padrão restauradas (clique em Salvar para aplicar)');
+            }
+        }
+
         function collectAiPayloadFromForm(mergedSheets) {
             let selectedTone = 'FRIENDLY';
             document.getElementsByName('ai_tone').forEach(r => { if (r.checked) selectedTone = r.value; });
+
+            const rawKeywords = (document.getElementById('ai-handoff-keywords').value || '')
+                .split(/\r?\n/)
+                .map(s => s.trim())
+                .filter(s => s.length > 0);
 
             return {
                 aiTriggersEnabled: document.getElementById('ai-triggers-enabled').checked,
@@ -3036,6 +3251,17 @@ object WebDashboardHtml {
                 tone: selectedTone,
                 systemPrompt: document.getElementById('ai-system-prompt').value,
                 knowledgeSpreadsheetUrls: mergedSheets,
+                assistantName: document.getElementById('ai-assistant-name').value.trim() || 'Alice',
+                ownerName: document.getElementById('ai-owner-name').value.trim() || 'Ton',
+                greetingEnabled: document.getElementById('ai-greeting-enabled').checked,
+                greetOnlyOnFirstContact: document.getElementById('ai-greeting-first-contact').checked,
+                greetingInactivityHours: parseInt(document.getElementById('ai-greeting-inactivity-hours').value, 10) || 24,
+                greetingTemplate: document.getElementById('ai-greeting-template').value,
+                handoffEnabled: document.getElementById('ai-handoff-enabled').checked,
+                handoffNotifyOnTransfer: document.getElementById('ai-handoff-notify').checked,
+                handoffAutoResumeHours: parseInt(document.getElementById('ai-handoff-auto-resume-hours').value, 10) || 24,
+                handoffMessage: document.getElementById('ai-handoff-message').value,
+                handoffHumanKeywords: rawKeywords,
                 audioTranscriptionEnabled: document.getElementById('ai-audio-transcription-enabled').checked,
                 audioTranscriptionLanguage: document.getElementById('ai-audio-transcription-lang').value.trim() || 'Português (Brasil)'
             };

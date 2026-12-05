@@ -352,6 +352,11 @@ class WebServerManager(private val context: Context) {
                         )
                     }
 
+                    val handoffKeywordsArr = JSONArray()
+                    ai.handoffHumanKeywords.forEach { handoffKeywordsArr.put(it) }
+                    val defaultHandoffKeywordsArr = JSONArray()
+                    AiAssistantSettings.DEFAULT_HANDOFF_KEYWORDS.forEach { defaultHandoffKeywordsArr.put(it) }
+
                     val obj = JSONObject().apply {
                         put("aiTriggersEnabled", ai.aiTriggersEnabled)
                         put("enhanceTextRulesWithAi", ai.enhanceTextRulesWithAi)
@@ -367,6 +372,22 @@ class WebServerManager(private val context: Context) {
                         put("spreadsheetNames", sheetNamesObj)
                         put("audioTranscriptionEnabled", audioEnabled)
                         put("audioTranscriptionLanguage", audioLang)
+                        put("assistantName", ai.assistantName)
+                        put("defaultAssistantName", AiAssistantSettings.DEFAULT_ASSISTANT_NAME)
+                        put("ownerName", ai.ownerName)
+                        put("defaultOwnerName", AiAssistantSettings.DEFAULT_OWNER_NAME)
+                        put("greetingEnabled", ai.greetingEnabled)
+                        put("greetingTemplate", ai.greetingTemplate)
+                        put("defaultGreetingTemplate", AiAssistantSettings.DEFAULT_GREETING_TEMPLATE)
+                        put("greetOnlyOnFirstContact", ai.greetOnlyOnFirstContact)
+                        put("greetingInactivityHours", ai.greetingInactivityHours)
+                        put("handoffEnabled", ai.handoffEnabled)
+                        put("handoffMessage", ai.handoffMessage)
+                        put("defaultHandoffMessage", AiAssistantSettings.DEFAULT_HANDOFF_MESSAGE)
+                        put("handoffHumanKeywords", handoffKeywordsArr)
+                        put("defaultHandoffKeywords", defaultHandoffKeywordsArr)
+                        put("handoffAutoResumeHours", ai.handoffAutoResumeHours)
+                        put("handoffNotifyOnTransfer", ai.handoffNotifyOnTransfer)
                     }
                     sendJsonResponse(output, 200, obj.toString())
                 } catch (e: Exception) {
@@ -407,6 +428,23 @@ class WebServerManager(private val context: Context) {
                         current.knowledgeSpreadsheetUrls
                     }
 
+                    val keywordsList = if (json.has("handoffHumanKeywords")) {
+                        val arr = json.optJSONArray("handoffHumanKeywords")
+                        val list = mutableListOf<String>()
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                val kw = arr.optString(i, "").trim()
+                                if (kw.isNotBlank()) list.add(kw)
+                            }
+                        } else {
+                            val rawStr = json.optString("handoffHumanKeywords", "")
+                            rawStr.lines().map { it.trim() }.filter { it.isNotBlank() }.forEach { list.add(it) }
+                        }
+                        list.distinct()
+                    } else {
+                        current.handoffHumanKeywords
+                    }
+
                     val updated = AiAssistantSettings(
                         aiTriggersEnabled = json.optBoolean("aiTriggersEnabled", current.aiTriggersEnabled),
                         enhanceTextRulesWithAi = json.optBoolean("enhanceTextRulesWithAi", current.enhanceTextRulesWithAi),
@@ -416,7 +454,22 @@ class WebServerManager(private val context: Context) {
                         tone = tone,
                         systemPrompt = rawPrompt,
                         addAiSignature = json.optBoolean("addAiSignature", current.addAiSignature),
-                        knowledgeSpreadsheetUrls = sheetsList
+                        knowledgeSpreadsheetUrls = sheetsList,
+                        assistantName = json.optString("assistantName", current.assistantName)
+                            .trim().ifBlank { AiAssistantSettings.DEFAULT_ASSISTANT_NAME },
+                        ownerName = json.optString("ownerName", current.ownerName)
+                            .trim().ifBlank { AiAssistantSettings.DEFAULT_OWNER_NAME },
+                        greetingEnabled = json.optBoolean("greetingEnabled", current.greetingEnabled),
+                        greetingTemplate = json.optString("greetingTemplate", current.greetingTemplate)
+                            .ifBlank { AiAssistantSettings.DEFAULT_GREETING_TEMPLATE },
+                        greetOnlyOnFirstContact = json.optBoolean("greetOnlyOnFirstContact", current.greetOnlyOnFirstContact),
+                        greetingInactivityHours = json.optInt("greetingInactivityHours", current.greetingInactivityHours).coerceIn(1, 720),
+                        handoffEnabled = json.optBoolean("handoffEnabled", current.handoffEnabled),
+                        handoffMessage = json.optString("handoffMessage", current.handoffMessage)
+                            .ifBlank { AiAssistantSettings.DEFAULT_HANDOFF_MESSAGE },
+                        handoffHumanKeywords = keywordsList,
+                        handoffAutoResumeHours = json.optInt("handoffAutoResumeHours", current.handoffAutoResumeHours).coerceIn(1, 720),
+                        handoffNotifyOnTransfer = json.optBoolean("handoffNotifyOnTransfer", current.handoffNotifyOnTransfer)
                     )
                     settingsRepository.updateAiAssistantSettings(updated)
 
@@ -433,6 +486,56 @@ class WebServerManager(private val context: Context) {
                     sendJsonResponse(output, 200, JSONObject().put("success", true).toString())
                 } catch (e: Exception) {
                     sendJsonResponse(output, 400, JSONObject().put("success", false).put("error", e.message ?: "JSON inválido").toString())
+                }
+            }
+
+            (method == "GET" && path == "/api/handoffs") -> {
+                if (!authenticatedTokens.contains(token)) {
+                    sendJsonResponse(output, 401, """{"error":"Não autorizado"}""")
+                    return
+                }
+                try {
+                    val ai = settingsRepository.aiAssistantSettings.first()
+                    app.handoffManager.purgeExpired(ai.handoffAutoResumeHours)
+                    val arr = JSONArray()
+                    val sdf = java.text.SimpleDateFormat("dd/MM HH:mm", java.util.Locale.getDefault())
+                    app.handoffManager.activeHandoffs.value.forEach { h ->
+                        arr.put(
+                            JSONObject().apply {
+                                put("contactIdentifier", h.contactIdentifier)
+                                put("displayName", h.displayName)
+                                put("conversationKey", h.conversationKey)
+                                put("startedAtMs", h.startedAtMs)
+                                put("lastMessageAtMs", h.lastMessageAtMs)
+                                put("timeFormatted", sdf.format(java.util.Date(h.lastMessageAtMs)))
+                                put("reason", h.reason.name)
+                                put("reasonLabel", h.reason.label)
+                                put("lastMessageSnippet", h.lastMessageSnippet)
+                            }
+                        )
+                    }
+                    sendJsonResponse(output, 200, arr.toString())
+                } catch (e: Exception) {
+                    sendJsonResponse(output, 400, JSONObject().put("error", e.message ?: "Erro ao listar atendimentos").toString())
+                }
+            }
+
+            (method == "POST" && path == "/api/handoffs/resume") -> {
+                if (!authenticatedTokens.contains(token)) {
+                    sendJsonResponse(output, 401, """{"error":"Não autorizado"}""")
+                    return
+                }
+                try {
+                    val json = JSONObject(body)
+                    val contactId = json.optString("contactIdentifier", "").trim()
+                    if (contactId.isBlank()) {
+                        sendJsonResponse(output, 400, JSONObject().put("success", false).put("error", "Contato inválido").toString())
+                        return
+                    }
+                    val resumed = messageEngine.resumeHandoff(contactId)
+                    sendJsonResponse(output, 200, JSONObject().put("success", resumed).toString())
+                } catch (e: Exception) {
+                    sendJsonResponse(output, 400, JSONObject().put("success", false).put("error", e.message ?: "Erro ao retomar bot").toString())
                 }
             }
 
@@ -508,7 +611,7 @@ class WebServerManager(private val context: Context) {
                         } else {
                             saved.knowledgeSpreadsheetUrls
                         }
-                        AiAssistantSettings(
+                        saved.copy(
                             aiTriggersEnabled = draftJson.optBoolean("aiTriggersEnabled", saved.aiTriggersEnabled),
                             enhanceTextRulesWithAi = draftJson.optBoolean("enhanceTextRulesWithAi", saved.enhanceTextRulesWithAi),
                             autoReplyOnNoMatch = draftJson.optBoolean("autoReplyOnNoMatch", saved.autoReplyOnNoMatch),
@@ -518,7 +621,16 @@ class WebServerManager(private val context: Context) {
                             systemPrompt = draftJson.optString("systemPrompt", saved.systemPrompt)
                                 .ifBlank { AiAssistantSettings.DEFAULT_SYSTEM_PROMPT },
                             addAiSignature = draftJson.optBoolean("addAiSignature", saved.addAiSignature),
-                            knowledgeSpreadsheetUrls = sheets
+                            knowledgeSpreadsheetUrls = sheets,
+                            assistantName = draftJson.optString("assistantName", saved.assistantName)
+                                .trim().ifBlank { saved.assistantName },
+                            ownerName = draftJson.optString("ownerName", saved.ownerName)
+                                .trim().ifBlank { saved.ownerName },
+                            greetingEnabled = draftJson.optBoolean("greetingEnabled", saved.greetingEnabled),
+                            greetingTemplate = draftJson.optString("greetingTemplate", saved.greetingTemplate)
+                                .ifBlank { saved.greetingTemplate },
+                            greetOnlyOnFirstContact = draftJson.optBoolean("greetOnlyOnFirstContact", saved.greetOnlyOnFirstContact),
+                            greetingInactivityHours = draftJson.optInt("greetingInactivityHours", saved.greetingInactivityHours).coerceIn(1, 720)
                         )
                     } else {
                         saved

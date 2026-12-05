@@ -6,6 +6,7 @@ import com.example.data.entity.AutomationLogEntity
 import com.example.data.entity.MessageEntity
 import com.example.domain.model.IncomingMessage
 import com.example.domain.model.Reply
+import com.example.utils.TextNormalizer
 import kotlinx.coroutines.flow.Flow
 import java.util.Calendar
 
@@ -23,6 +24,75 @@ class MessageRepository(
 
     fun getRecentConversations(): Flow<List<MessageEntity>> =
         messageDao.getRecentConversations()
+
+    /**
+     * Busca mensagens antigas relevantes apenas dentro da conversa informada (nunca vaza outras conversas).
+     */
+    suspend fun searchMessages(
+        conversationKey: String,
+        keywords: List<String>,
+        limit: Int = 10,
+        excludeTimestampsAndTexts: Set<String> = emptySet()
+    ): List<MessageEntity> {
+        val normalizedKeywords = keywords
+            .map { TextNormalizer.normalize(it) }
+            .filter { it.length >= 4 }
+            .distinct()
+        if (conversationKey.isBlank() || normalizedKeywords.isEmpty() || limit <= 0) {
+            return emptyList()
+        }
+
+        val candidatesMap = LinkedHashMap<String, MessageEntity>()
+
+        // 1. Busca direta no banco por cada palavra-chave (escala para histórico antigo)
+        for (kw in normalizedKeywords.take(8)) {
+            val matches = try {
+                messageDao.searchMessagesByKeywordInConversation(
+                    conversationId = conversationKey,
+                    keyword = kw,
+                    limit = limit * 3
+                )
+            } catch (_: Exception) {
+                emptyList()
+            }
+            matches.forEach { msg ->
+                if (msg.conversationId == conversationKey) {
+                    val uniqueKey = "${msg.timestamp}|${msg.direction}|${msg.text}"
+                    candidatesMap[uniqueKey] = msg
+                }
+            }
+        }
+
+        // 2. Complementa com as últimas 500 mensagens da conversa para suportar busca sem acento
+        val recentPool = try {
+            messageDao.getRecentMessagesForConversationDirect(conversationKey, 500)
+        } catch (_: Exception) {
+            emptyList()
+        }
+        recentPool.forEach { msg ->
+            if (msg.conversationId == conversationKey) {
+                val uniqueKey = "${msg.timestamp}|${msg.direction}|${msg.text}"
+                candidatesMap[uniqueKey] = msg
+            }
+        }
+
+        return candidatesMap.values
+            .asSequence()
+            .filter { msg ->
+                msg.conversationId == conversationKey &&
+                    "${msg.timestamp}|${msg.direction}|${msg.text}" !in excludeTimestampsAndTexts
+            }
+            .mapNotNull { msg ->
+                val normalizedMsg = TextNormalizer.normalize(msg.text)
+                val score = normalizedKeywords.count { kw -> normalizedMsg.contains(kw) }
+                if (score > 0) msg to score else null
+            }
+            .sortedWith(compareByDescending<Pair<MessageEntity, Int>> { it.second }.thenByDescending { it.first.timestamp })
+            .take(limit)
+            .map { it.first }
+            .sortedBy { it.timestamp }
+            .toList()
+    }
 
     fun getAllLogs(): Flow<List<AutomationLogEntity>> = logDao.getAllLogs()
 
@@ -146,5 +216,39 @@ class MessageRepository(
         calendar.set(Calendar.SECOND, 0)
         calendar.set(Calendar.MILLISECOND, 0)
         return calendar.timeInMillis
+    }
+
+    companion object {
+        private val SEARCH_STOPWORDS = setOf(
+            "para", "como", "voce", "voces", "mais", "muito", "muita", "muitos", "muitas",
+            "essa", "esse", "isso", "este", "esta", "isto", "aqui", "quando", "onde",
+            "qual", "quais", "sobre", "ontem", "hoje", "amanha", "tenho", "quero",
+            "pode", "podia", "poderia", "favor", "obrigado", "obrigada", "tudo", "algo",
+            "alguem", "minha", "meus", "minhas", "suas", "seus", "pelo", "pela", "pelos",
+            "pelas", "comigo", "entre", "depois", "antes", "porque", "porquê", "mesmo",
+            "ainda", "estou", "esta", "estao", "foram", "fazer", "preciso", "gostaria",
+            "saber", "dizer", "disse", "falei", "falou", "perguntei", "perguntou",
+            "mandar", "mandei", "aquele", "aquela", "aquilo", "nesta", "nesse", "nessa",
+            "numa", "nuns", "umas", "uns", "cujo", "cuja", "assim", "entao", "sera",
+            "tinha", "temos", "terem", "seja", "bom", "boa", "tarde", "noite", "dias",
+            "semanas", "horas", "coisa", "coisas", "outra", "outro", "outros", "outras"
+        )
+
+        /**
+         * Extrai palavras-chave relevantes (>= 4 letras, ignorando stopwords comuns) para busca no histórico.
+         */
+        fun extractSearchKeywords(text: String): List<String> {
+            val normalized = TextNormalizer.normalize(text)
+            if (normalized.isBlank()) return emptyList()
+            return normalized
+                .split(Regex("\\s+"))
+                .filter { token ->
+                    token.length >= 4 &&
+                        token !in SEARCH_STOPWORDS &&
+                        !token.all { it.isDigit() }
+                }
+                .distinct()
+                .take(8)
+        }
     }
 }

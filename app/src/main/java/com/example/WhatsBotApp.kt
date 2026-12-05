@@ -75,6 +75,10 @@ class WhatsBotApp : Application() {
         com.example.domain.ai.AiReplyService()
     }
 
+    val handoffManager: com.example.domain.handoff.HandoffManager by lazy {
+        com.example.domain.handoff.HandoffManager(settingsRepository)
+    }
+
     val webServerManager by lazy {
         com.example.web.WebServerManager(this)
     }
@@ -121,7 +125,8 @@ class WhatsBotApp : Application() {
             audioTranscriptionService = audioTranscriptionService,
             aiReplyService = aiReplyService,
             voiceNoteResolver = voiceNoteResolver,
-            context = this
+            context = this,
+            handoffManager = handoffManager
         )
     }
 
@@ -152,10 +157,14 @@ class WhatsBotApp : Application() {
         // Start Tuya Battery Monitor
         batteryTuyaManager.start()
 
-        // Clean up any historical system notifications and duplicate entries
+        // Clean up any historical system notifications, duplicate entries, and load/purge persisted handoffs
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
             try {
                 messageRepository.cleanupSystemAndDuplicateMessages()
+            } catch (_: Exception) {}
+            try {
+                val aiCfg = settingsRepository.getAiAssistantSettingsSync()
+                handoffManager.loadPersistedSessions(autoResumeHours = aiCfg.handoffAutoResumeHours)
             } catch (_: Exception) {}
         }
     }

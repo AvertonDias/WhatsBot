@@ -19,6 +19,22 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY timestamp ASC")
     fun getMessagesForConversation(conversationId: String): Flow<List<MessageEntity>>
 
+    @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY timestamp DESC LIMIT :limit")
+    suspend fun getRecentMessagesForConversationDirect(conversationId: String, limit: Int): List<MessageEntity>
+
+    @Query("""
+        SELECT * FROM messages
+        WHERE conversationId = :conversationId
+          AND LOWER(text) LIKE '%' || :keyword || '%'
+        ORDER BY timestamp DESC
+        LIMIT :limit
+    """)
+    suspend fun searchMessagesByKeywordInConversation(
+        conversationId: String,
+        keyword: String,
+        limit: Int
+    ): List<MessageEntity>
+
     /**
      * Retrieves the latest message for each conversation to list distinct conversations.
      */

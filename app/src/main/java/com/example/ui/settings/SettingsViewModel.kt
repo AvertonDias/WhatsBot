@@ -92,6 +92,30 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun saveAiAssistantSettings(settings: AiAssistantSettings) {
+        viewModelScope.launch {
+            settingsRepository.updateAiAssistantSettings(
+                settings.copy(
+                    systemPrompt = settings.systemPrompt.ifBlank { AiAssistantSettings.DEFAULT_SYSTEM_PROMPT },
+                    assistantName = settings.assistantName.trim().ifBlank { AiAssistantSettings.DEFAULT_ASSISTANT_NAME },
+                    ownerName = settings.ownerName.trim().ifBlank { AiAssistantSettings.DEFAULT_OWNER_NAME },
+                    greetingTemplate = settings.greetingTemplate.ifBlank { AiAssistantSettings.DEFAULT_GREETING_TEMPLATE },
+                    greetingInactivityHours = settings.greetingInactivityHours.coerceIn(1, 720),
+                    handoffMessage = settings.handoffMessage.ifBlank { AiAssistantSettings.DEFAULT_HANDOFF_MESSAGE },
+                    handoffHumanKeywords = settings.handoffHumanKeywords
+                        .map { it.trim() }
+                        .filter { it.isNotBlank() }
+                        .distinct(),
+                    handoffAutoResumeHours = settings.handoffAutoResumeHours.coerceIn(1, 720),
+                    knowledgeSpreadsheetUrls = settings.knowledgeSpreadsheetUrls
+                        .map { it.trim() }
+                        .filter { it.isNotBlank() }
+                        .distinct()
+                )
+            )
+        }
+    }
+
     fun saveAiAssistantSettings(
         aiTriggersEnabled: Boolean,
         enhanceTextRulesWithAi: Boolean,
@@ -104,8 +128,9 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         knowledgeSpreadsheetUrls: List<String> = emptyList()
     ) {
         viewModelScope.launch {
-            settingsRepository.updateAiAssistantSettings(
-                AiAssistantSettings(
+            val current = settingsRepository.getAiAssistantSettingsSync()
+            saveAiAssistantSettings(
+                current.copy(
                     aiTriggersEnabled = aiTriggersEnabled,
                     enhanceTextRulesWithAi = enhanceTextRulesWithAi,
                     autoReplyOnNoMatch = autoReplyOnNoMatch,
@@ -115,9 +140,6 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                     systemPrompt = systemPrompt.ifBlank { AiAssistantSettings.DEFAULT_SYSTEM_PROMPT },
                     addAiSignature = addAiSignature,
                     knowledgeSpreadsheetUrls = knowledgeSpreadsheetUrls
-                        .map { it.trim() }
-                        .filter { it.isNotBlank() }
-                        .distinct()
                 )
             )
         }

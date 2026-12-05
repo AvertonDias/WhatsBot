@@ -67,6 +67,19 @@ class SettingsRepository(private val context: Context) {
         val AI_SYSTEM_PROMPT = stringPreferencesKey("ai_system_prompt")
         val AI_ADD_SIGNATURE = booleanPreferencesKey("ai_add_signature")
         val AI_KNOWLEDGE_SPREADSHEET_URLS = stringPreferencesKey("ai_knowledge_spreadsheet_urls")
+        val AI_ASSISTANT_NAME = stringPreferencesKey("ai_assistant_name")
+        val AI_OWNER_NAME = stringPreferencesKey("ai_owner_name")
+        val AI_GREETING_ENABLED = booleanPreferencesKey("ai_greeting_enabled")
+        val AI_GREETING_TEMPLATE = stringPreferencesKey("ai_greeting_template")
+        val AI_GREET_ONLY_FIRST_CONTACT = booleanPreferencesKey("ai_greet_only_first_contact")
+        val AI_GREETING_INACTIVITY_HOURS = intPreferencesKey("ai_greeting_inactivity_hours")
+        val AI_HANDOFF_ENABLED = booleanPreferencesKey("ai_handoff_enabled")
+        val AI_HANDOFF_MESSAGE = stringPreferencesKey("ai_handoff_message")
+        val AI_HANDOFF_HUMAN_KEYWORDS = stringPreferencesKey("ai_handoff_human_keywords")
+        val AI_HANDOFF_AUTO_RESUME_HOURS = intPreferencesKey("ai_handoff_auto_resume_hours")
+        val AI_HANDOFF_NOTIFY_ON_TRANSFER = booleanPreferencesKey("ai_handoff_notify_on_transfer")
+        val HANDOFF_ACTIVE_SESSIONS = stringPreferencesKey("handoff_active_sessions_json")
+        val GREETING_TIMESTAMPS = stringPreferencesKey("greeting_timestamps_json")
     }
 
     suspend fun getTuyaSettingsSync(): com.example.domain.tuya.TuyaSettings {
@@ -386,6 +399,26 @@ class SettingsRepository(private val context: Context) {
         return arr.toString()
     }
 
+    private fun decodeStringList(raw: String?, fallback: List<String> = emptyList()): List<String> {
+        if (raw == null) return fallback
+        if (raw.isBlank()) return emptyList()
+        return try {
+            val arr = org.json.JSONArray(raw)
+            (0 until arr.length())
+                .map { arr.optString(it, "").trim() }
+                .filter { it.isNotBlank() }
+                .distinct()
+        } catch (_: Exception) {
+            raw.lines().map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        }
+    }
+
+    private fun encodeStringList(items: List<String>): String {
+        val arr = org.json.JSONArray()
+        items.map { it.trim() }.filter { it.isNotBlank() }.distinct().forEach { arr.put(it) }
+        return arr.toString()
+    }
+
     val aiAssistantSettings: Flow<com.example.domain.ai.AiAssistantSettings> = context.dataStore.data.map { prefs ->
         val toneName = prefs[PreferencesKeys.AI_TONE] ?: com.example.domain.ai.AiTone.FRIENDLY.name
         val tone = try {
@@ -403,7 +436,25 @@ class SettingsRepository(private val context: Context) {
             systemPrompt = prefs[PreferencesKeys.AI_SYSTEM_PROMPT]
                 ?: com.example.domain.ai.AiAssistantSettings.DEFAULT_SYSTEM_PROMPT,
             addAiSignature = prefs[PreferencesKeys.AI_ADD_SIGNATURE] ?: false,
-            knowledgeSpreadsheetUrls = decodeSpreadsheetUrls(prefs[PreferencesKeys.AI_KNOWLEDGE_SPREADSHEET_URLS])
+            knowledgeSpreadsheetUrls = decodeSpreadsheetUrls(prefs[PreferencesKeys.AI_KNOWLEDGE_SPREADSHEET_URLS]),
+            assistantName = prefs[PreferencesKeys.AI_ASSISTANT_NAME]?.takeIf { it.isNotBlank() }
+                ?: com.example.domain.ai.AiAssistantSettings.DEFAULT_ASSISTANT_NAME,
+            ownerName = prefs[PreferencesKeys.AI_OWNER_NAME]?.takeIf { it.isNotBlank() }
+                ?: com.example.domain.ai.AiAssistantSettings.DEFAULT_OWNER_NAME,
+            greetingEnabled = prefs[PreferencesKeys.AI_GREETING_ENABLED] ?: true,
+            greetingTemplate = prefs[PreferencesKeys.AI_GREETING_TEMPLATE]?.takeIf { it.isNotBlank() }
+                ?: com.example.domain.ai.AiAssistantSettings.DEFAULT_GREETING_TEMPLATE,
+            greetOnlyOnFirstContact = prefs[PreferencesKeys.AI_GREET_ONLY_FIRST_CONTACT] ?: true,
+            greetingInactivityHours = (prefs[PreferencesKeys.AI_GREETING_INACTIVITY_HOURS] ?: 24).coerceIn(1, 720),
+            handoffEnabled = prefs[PreferencesKeys.AI_HANDOFF_ENABLED] ?: true,
+            handoffMessage = prefs[PreferencesKeys.AI_HANDOFF_MESSAGE]?.takeIf { it.isNotBlank() }
+                ?: com.example.domain.ai.AiAssistantSettings.DEFAULT_HANDOFF_MESSAGE,
+            handoffHumanKeywords = decodeStringList(
+                prefs[PreferencesKeys.AI_HANDOFF_HUMAN_KEYWORDS],
+                com.example.domain.ai.AiAssistantSettings.DEFAULT_HANDOFF_KEYWORDS
+            ),
+            handoffAutoResumeHours = (prefs[PreferencesKeys.AI_HANDOFF_AUTO_RESUME_HOURS] ?: 24).coerceIn(1, 720),
+            handoffNotifyOnTransfer = prefs[PreferencesKeys.AI_HANDOFF_NOTIFY_ON_TRANSFER] ?: true
         )
     }
 
@@ -440,6 +491,136 @@ class SettingsRepository(private val context: Context) {
             it[PreferencesKeys.AI_SYSTEM_PROMPT] = settings.systemPrompt.trim()
             it[PreferencesKeys.AI_ADD_SIGNATURE] = settings.addAiSignature
             it[PreferencesKeys.AI_KNOWLEDGE_SPREADSHEET_URLS] = encodeSpreadsheetUrls(settings.knowledgeSpreadsheetUrls)
+            it[PreferencesKeys.AI_ASSISTANT_NAME] = settings.assistantName.trim()
+                .ifBlank { com.example.domain.ai.AiAssistantSettings.DEFAULT_ASSISTANT_NAME }
+            it[PreferencesKeys.AI_OWNER_NAME] = settings.ownerName.trim()
+                .ifBlank { com.example.domain.ai.AiAssistantSettings.DEFAULT_OWNER_NAME }
+            it[PreferencesKeys.AI_GREETING_ENABLED] = settings.greetingEnabled
+            it[PreferencesKeys.AI_GREETING_TEMPLATE] = settings.greetingTemplate.trim()
+                .ifBlank { com.example.domain.ai.AiAssistantSettings.DEFAULT_GREETING_TEMPLATE }
+            it[PreferencesKeys.AI_GREET_ONLY_FIRST_CONTACT] = settings.greetOnlyOnFirstContact
+            it[PreferencesKeys.AI_GREETING_INACTIVITY_HOURS] = settings.greetingInactivityHours.coerceIn(1, 720)
+            it[PreferencesKeys.AI_HANDOFF_ENABLED] = settings.handoffEnabled
+            it[PreferencesKeys.AI_HANDOFF_MESSAGE] = settings.handoffMessage.trim()
+                .ifBlank { com.example.domain.ai.AiAssistantSettings.DEFAULT_HANDOFF_MESSAGE }
+            it[PreferencesKeys.AI_HANDOFF_HUMAN_KEYWORDS] = encodeStringList(settings.handoffHumanKeywords)
+            it[PreferencesKeys.AI_HANDOFF_AUTO_RESUME_HOURS] = settings.handoffAutoResumeHours.coerceIn(1, 720)
+            it[PreferencesKeys.AI_HANDOFF_NOTIFY_ON_TRANSFER] = settings.handoffNotifyOnTransfer
+        }
+    }
+
+    private fun decodeHandoffSessions(raw: String?): List<com.example.domain.handoff.HandoffSession> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return try {
+            val arr = org.json.JSONArray(raw)
+            (0 until arr.length()).mapNotNull { idx ->
+                val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
+                val contact = obj.optString("contactIdentifier", "").trim()
+                if (contact.isBlank()) return@mapNotNull null
+                com.example.domain.handoff.HandoffSession(
+                    contactIdentifier = contact,
+                    displayName = obj.optString("displayName", contact),
+                    conversationKey = obj.optString("conversationKey", contact),
+                    startedAtMs = obj.optLong("startedAtMs", 0L),
+                    lastMessageAtMs = obj.optLong("lastMessageAtMs", 0L),
+                    reason = com.example.domain.handoff.HandoffReason.fromString(obj.optString("reason")),
+                    lastMessageSnippet = obj.optString("lastMessageSnippet", "")
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun encodeHandoffSessions(sessions: List<com.example.domain.handoff.HandoffSession>): String {
+        val arr = org.json.JSONArray()
+        sessions.forEach { s ->
+            arr.put(
+                org.json.JSONObject().apply {
+                    put("contactIdentifier", s.contactIdentifier)
+                    put("displayName", s.displayName)
+                    put("conversationKey", s.conversationKey)
+                    put("startedAtMs", s.startedAtMs)
+                    put("lastMessageAtMs", s.lastMessageAtMs)
+                    put("reason", s.reason.name)
+                    put("lastMessageSnippet", s.lastMessageSnippet)
+                }
+            )
+        }
+        return arr.toString()
+    }
+
+    suspend fun getActiveHandoffsSync(): List<com.example.domain.handoff.HandoffSession> {
+        return try {
+            val prefs = context.dataStore.data.first()
+            decodeHandoffSessions(prefs[PreferencesKeys.HANDOFF_ACTIVE_SESSIONS])
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    suspend fun saveHandoffSession(session: com.example.domain.handoff.HandoffSession) {
+        context.dataStore.edit { prefs ->
+            val current = decodeHandoffSessions(prefs[PreferencesKeys.HANDOFF_ACTIVE_SESSIONS]).toMutableList()
+            current.removeAll { it.contactIdentifier.equals(session.contactIdentifier, ignoreCase = true) }
+            current.add(0, session)
+            prefs[PreferencesKeys.HANDOFF_ACTIVE_SESSIONS] = encodeHandoffSessions(current.take(200))
+        }
+    }
+
+    suspend fun removeHandoffSession(contactIdentifier: String) {
+        context.dataStore.edit { prefs ->
+            val current = decodeHandoffSessions(prefs[PreferencesKeys.HANDOFF_ACTIVE_SESSIONS])
+            val filtered = current.filterNot { it.contactIdentifier.equals(contactIdentifier, ignoreCase = true) }
+            prefs[PreferencesKeys.HANDOFF_ACTIVE_SESSIONS] = encodeHandoffSessions(filtered)
+        }
+    }
+
+    suspend fun getGreetingTimestampsSync(): Map<String, Long> {
+        return try {
+            val raw = context.dataStore.data.first()[PreferencesKeys.GREETING_TIMESTAMPS] ?: return emptyMap()
+            val obj = org.json.JSONObject(raw)
+            val result = mutableMapOf<String, Long>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = obj.optLong(k, 0L)
+                if (k.isNotBlank() && v > 0L) result[k] = v
+            }
+            result
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    suspend fun saveGreetingTimestamp(contactKey: String, timestampMs: Long) {
+        context.dataStore.edit { prefs ->
+            val current = try {
+                val raw = prefs[PreferencesKeys.GREETING_TIMESTAMPS]
+                if (raw.isNullOrBlank()) mutableMapOf()
+                else {
+                    val obj = org.json.JSONObject(raw)
+                    val map = mutableMapOf<String, Long>()
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        map[k] = obj.optLong(k, 0L)
+                    }
+                    map
+                }
+            } catch (_: Exception) {
+                mutableMapOf()
+            }
+            current[contactKey.trim().lowercase()] = timestampMs
+            // Mantém no máximo os 300 contatos mais recentes para evitar crescimento indefinido
+            val trimmed = if (current.size > 300) {
+                current.entries.sortedByDescending { it.value }.take(300).associate { it.key to it.value }
+            } else {
+                current
+            }
+            val out = org.json.JSONObject()
+            trimmed.forEach { (k, v) -> out.put(k, v) }
+            prefs[PreferencesKeys.GREETING_TIMESTAMPS] = out.toString()
         }
     }
 

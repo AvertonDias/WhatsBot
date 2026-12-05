@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -22,7 +23,9 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SupportAgent
 import androidx.compose.material.icons.filled.TableChart
+import androidx.compose.material.icons.filled.WavingHand
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -51,6 +54,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -69,17 +73,7 @@ fun AiAssistantSettingsCard(
     spreadsheetStatuses: Map<String, KnowledgeSpreadsheetStatus> = emptyMap(),
     isVerifyingSpreadsheets: Boolean = false,
     onVerifySpreadsheets: (List<String>) -> Unit = {},
-    onSaveSettings: (
-        aiTriggersEnabled: Boolean,
-        enhanceTextRulesWithAi: Boolean,
-        autoReplyOnNoMatch: Boolean,
-        includeRulesContext: Boolean,
-        replyInGroups: Boolean,
-        tone: AiTone,
-        systemPrompt: String,
-        addAiSignature: Boolean,
-        knowledgeSpreadsheetUrls: List<String>
-    ) -> Unit,
+    onSaveSettings: (AiAssistantSettings) -> Unit,
     onOpenTestDialog: (draftSettings: AiAssistantSettings) -> Unit
 ) {
     var aiTriggersEnabled by remember(settings.aiTriggersEnabled) { mutableStateOf(settings.aiTriggersEnabled) }
@@ -95,12 +89,65 @@ fun AiAssistantSettingsCard(
     }
     var newSpreadsheetInput by remember { mutableStateOf("") }
 
+    // Identidade personalizável
+    var assistantName by remember(settings.assistantName) { mutableStateOf(settings.assistantName) }
+    var ownerName by remember(settings.ownerName) { mutableStateOf(settings.ownerName) }
+
+    // Saudação no primeiro contato
+    var greetingEnabled by remember(settings.greetingEnabled) { mutableStateOf(settings.greetingEnabled) }
+    var greetOnlyOnFirstContact by remember(settings.greetOnlyOnFirstContact) { mutableStateOf(settings.greetOnlyOnFirstContact) }
+    var greetingInactivityHoursText by remember(settings.greetingInactivityHours) {
+        mutableStateOf(settings.greetingInactivityHours.toString())
+    }
+    var greetingTemplate by remember(settings.greetingTemplate) { mutableStateOf(settings.greetingTemplate) }
+
+    // Transferência para atendimento humano
+    var handoffEnabled by remember(settings.handoffEnabled) { mutableStateOf(settings.handoffEnabled) }
+    var handoffNotifyOnTransfer by remember(settings.handoffNotifyOnTransfer) { mutableStateOf(settings.handoffNotifyOnTransfer) }
+    var handoffAutoResumeHoursText by remember(settings.handoffAutoResumeHours) {
+        mutableStateOf(settings.handoffAutoResumeHours.toString())
+    }
+    var handoffMessage by remember(settings.handoffMessage) { mutableStateOf(settings.handoffMessage) }
+    var handoffKeywordsText by remember(settings.handoffHumanKeywords) {
+        mutableStateOf(settings.handoffHumanKeywords.joinToString("\n"))
+    }
+
     fun mergePendingSpreadsheets(): List<String> {
         val pending = newSpreadsheetInput
             .lines()
             .map { it.trim() }
             .filter { it.isNotBlank() }
         return (spreadsheetUrls + pending).distinct()
+    }
+
+    fun buildCurrentSettings(sheets: List<String> = mergePendingSpreadsheets()): AiAssistantSettings {
+        val parsedKeywords = handoffKeywordsText
+            .lines()
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+        return AiAssistantSettings(
+            aiTriggersEnabled = aiTriggersEnabled,
+            enhanceTextRulesWithAi = enhanceTextRulesWithAi,
+            autoReplyOnNoMatch = autoReplyOnNoMatch,
+            includeRulesContext = includeRulesContext,
+            replyInGroups = replyInGroups,
+            tone = selectedTone,
+            systemPrompt = systemPrompt.ifBlank { AiAssistantSettings.DEFAULT_SYSTEM_PROMPT },
+            addAiSignature = addAiSignature,
+            knowledgeSpreadsheetUrls = sheets,
+            assistantName = assistantName.trim().ifBlank { AiAssistantSettings.DEFAULT_ASSISTANT_NAME },
+            ownerName = ownerName.trim().ifBlank { AiAssistantSettings.DEFAULT_OWNER_NAME },
+            greetingEnabled = greetingEnabled,
+            greetingTemplate = greetingTemplate.ifBlank { AiAssistantSettings.DEFAULT_GREETING_TEMPLATE },
+            greetOnlyOnFirstContact = greetOnlyOnFirstContact,
+            greetingInactivityHours = (greetingInactivityHoursText.toIntOrNull() ?: 24).coerceIn(1, 720),
+            handoffEnabled = handoffEnabled,
+            handoffMessage = handoffMessage.ifBlank { AiAssistantSettings.DEFAULT_HANDOFF_MESSAGE },
+            handoffHumanKeywords = parsedKeywords,
+            handoffAutoResumeHours = (handoffAutoResumeHoursText.toIntOrNull() ?: 24).coerceIn(1, 720),
+            handoffNotifyOnTransfer = handoffNotifyOnTransfer
+        )
     }
 
     Card(
@@ -159,17 +206,7 @@ fun AiAssistantSettingsCard(
                     checked = aiTriggersEnabled,
                     onCheckedChange = { checked ->
                         aiTriggersEnabled = checked
-                        onSaveSettings(
-                            checked,
-                            enhanceTextRulesWithAi,
-                            autoReplyOnNoMatch,
-                            includeRulesContext,
-                            replyInGroups,
-                            selectedTone,
-                            systemPrompt,
-                            addAiSignature,
-                            mergePendingSpreadsheets()
-                        )
+                        onSaveSettings(buildCurrentSettings().copy(aiTriggersEnabled = checked))
                     },
                     modifier = Modifier.testTag("ai_triggers_switch"),
                     colors = SwitchDefaults.colors(
@@ -307,6 +344,305 @@ fun AiAssistantSettingsCard(
 
             Spacer(modifier = Modifier.height(14.dp))
 
+            // Identidade da Assistente e Responsável
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Identidade e Nomes Personalizáveis",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp
+                    )
+                    Text(
+                        text = "Usados automaticamente na saudação e nas mensagens de transferência via variáveis #Nome_Assistente e #Nome_Responsavel.",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = assistantName,
+                            onValueChange = { assistantName = it },
+                            label = { Text("Nome da assistente") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("ai_assistant_name_input")
+                        )
+                        OutlinedTextField(
+                            value = ownerName,
+                            onValueChange = { ownerName = it },
+                            label = { Text("Nome do responsável") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("ai_owner_name_input")
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Saudação no Primeiro Contato
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.WavingHand,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Saudação no Primeiro Contato",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Enviar saudação automática", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            Text(
+                                "Adiciona uma apresentação amigável antes da 1ª resposta da IA em chats individuais.",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = greetingEnabled,
+                            onCheckedChange = { greetingEnabled = it },
+                            modifier = Modifier.testTag("ai_greeting_enabled_switch")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Apenas no 1º contato / após inatividade", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            Text(
+                                "Evita repetir a saudação em mensagens seguidas da mesma conversa.",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = greetOnlyOnFirstContact,
+                            onCheckedChange = { greetOnlyOnFirstContact = it },
+                            modifier = Modifier.testTag("ai_greeting_first_contact_switch")
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = greetingInactivityHoursText,
+                        onValueChange = { greetingInactivityHoursText = it.filter { ch -> ch.isDigit() } },
+                        label = { Text("Reenviar saudação após (horas sem contato)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ai_greeting_inactivity_hours_input")
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Texto da saudação:",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp
+                        )
+                        TextButton(
+                            onClick = { greetingTemplate = AiAssistantSettings.DEFAULT_GREETING_TEMPLATE }
+                        ) {
+                            Text("Restaurar padrão", fontSize = 11.sp)
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = greetingTemplate,
+                        onValueChange = { greetingTemplate = it },
+                        minLines = 3,
+                        maxLines = 5,
+                        supportingText = {
+                            Text(
+                                "Variáveis: #Primeiro_Nome, #Nome_Assistente, #Nome_Responsavel",
+                                fontSize = 11.sp
+                            )
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ai_greeting_template_input")
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Transferência para Atendimento Humano
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SupportAgent,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Transferência para Atendimento Humano",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Transferir quando não souber ou pedirem", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            Text(
+                                "Avisa a pessoa, pausa o bot nessa conversa e alerta você para assumir.",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = handoffEnabled,
+                            onCheckedChange = { handoffEnabled = it },
+                            modifier = Modifier.testTag("ai_handoff_enabled_switch")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Notificar no celular ao transferir", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            Text(
+                                "Exibe alerta com o nome da pessoa e trecho da mensagem.",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = handoffNotifyOnTransfer,
+                            onCheckedChange = { handoffNotifyOnTransfer = it },
+                            modifier = Modifier.testTag("ai_handoff_notify_switch")
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = handoffAutoResumeHoursText,
+                        onValueChange = { handoffAutoResumeHoursText = it.filter { ch -> ch.isDigit() } },
+                        label = { Text("Retomar bot automaticamente após (horas)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ai_handoff_auto_resume_input")
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Mensagem ao transferir:",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp
+                        )
+                        TextButton(
+                            onClick = { handoffMessage = AiAssistantSettings.DEFAULT_HANDOFF_MESSAGE }
+                        ) {
+                            Text("Restaurar padrão", fontSize = 11.sp)
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = handoffMessage,
+                        onValueChange = { handoffMessage = it },
+                        minLines = 2,
+                        maxLines = 4,
+                        supportingText = {
+                            Text(
+                                "Use #Nome_Responsavel para incluir o nome do responsável.",
+                                fontSize = 11.sp
+                            )
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ai_handoff_message_input")
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Frases que acionam atendimento humano (1 por linha):",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = {
+                                handoffKeywordsText = AiAssistantSettings.DEFAULT_HANDOFF_KEYWORDS.joinToString("\n")
+                            }
+                        ) {
+                            Text("Restaurar padrão", fontSize = 11.sp)
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = handoffKeywordsText,
+                        onValueChange = { handoffKeywordsText = it },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ai_handoff_keywords_input")
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
             // Planilhas com as Respostas Principais (1 ou mais)
             Surface(
                 shape = RoundedCornerShape(12.dp),
@@ -377,17 +713,7 @@ fun AiAssistantSettingsCard(
                                                 onClick = {
                                                     val updated = spreadsheetUrls.filterIndexed { i, _ -> i != index }
                                                     spreadsheetUrls = updated
-                                                    onSaveSettings(
-                                                        aiTriggersEnabled,
-                                                        enhanceTextRulesWithAi,
-                                                        autoReplyOnNoMatch,
-                                                        includeRulesContext,
-                                                        replyInGroups,
-                                                        selectedTone,
-                                                        systemPrompt,
-                                                        addAiSignature,
-                                                        updated
-                                                    )
+                                                    onSaveSettings(buildCurrentSettings(updated))
                                                 },
                                                 modifier = Modifier
                                                     .minimumInteractiveComponentSize()
@@ -463,17 +789,7 @@ fun AiAssistantSettingsCard(
                                 val updated = mergePendingSpreadsheets()
                                 spreadsheetUrls = updated
                                 newSpreadsheetInput = ""
-                                onSaveSettings(
-                                    aiTriggersEnabled,
-                                    enhanceTextRulesWithAi,
-                                    autoReplyOnNoMatch,
-                                    includeRulesContext,
-                                    replyInGroups,
-                                    selectedTone,
-                                    systemPrompt,
-                                    addAiSignature,
-                                    updated
-                                )
+                                onSaveSettings(buildCurrentSettings(updated))
                                 onVerifySpreadsheets(updated)
                             },
                             enabled = newSpreadsheetInput.isNotBlank(),
@@ -498,17 +814,7 @@ fun AiAssistantSettingsCard(
                                 if (newSpreadsheetInput.isNotBlank()) {
                                     spreadsheetUrls = effectiveAll
                                     newSpreadsheetInput = ""
-                                    onSaveSettings(
-                                        aiTriggersEnabled,
-                                        enhanceTextRulesWithAi,
-                                        autoReplyOnNoMatch,
-                                        includeRulesContext,
-                                        replyInGroups,
-                                        selectedTone,
-                                        systemPrompt,
-                                        addAiSignature,
-                                        effectiveAll
-                                    )
+                                    onSaveSettings(buildCurrentSettings(effectiveAll))
                                 }
                                 onVerifySpreadsheets(effectiveAll)
                             },
@@ -603,17 +909,7 @@ fun AiAssistantSettingsCard(
                         val mergedSheets = mergePendingSpreadsheets()
                         spreadsheetUrls = mergedSheets
                         newSpreadsheetInput = ""
-                        onSaveSettings(
-                            aiTriggersEnabled,
-                            enhanceTextRulesWithAi,
-                            autoReplyOnNoMatch,
-                            includeRulesContext,
-                            replyInGroups,
-                            selectedTone,
-                            systemPrompt,
-                            addAiSignature,
-                            mergedSheets
-                        )
+                        onSaveSettings(buildCurrentSettings(mergedSheets))
                     },
                     modifier = Modifier
                         .weight(1f)
@@ -627,18 +923,7 @@ fun AiAssistantSettingsCard(
                 OutlinedButton(
                     onClick = {
                         val mergedSheets = mergePendingSpreadsheets()
-                        val draft = AiAssistantSettings(
-                            aiTriggersEnabled = aiTriggersEnabled,
-                            enhanceTextRulesWithAi = enhanceTextRulesWithAi,
-                            autoReplyOnNoMatch = autoReplyOnNoMatch,
-                            includeRulesContext = includeRulesContext,
-                            replyInGroups = replyInGroups,
-                            tone = selectedTone,
-                            systemPrompt = systemPrompt.ifBlank { AiAssistantSettings.DEFAULT_SYSTEM_PROMPT },
-                            addAiSignature = addAiSignature,
-                            knowledgeSpreadsheetUrls = mergedSheets
-                        )
-                        onOpenTestDialog(draft)
+                        onOpenTestDialog(buildCurrentSettings(mergedSheets))
                     },
                     modifier = Modifier
                         .weight(1f)

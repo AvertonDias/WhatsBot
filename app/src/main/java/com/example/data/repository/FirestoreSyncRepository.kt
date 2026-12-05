@@ -88,7 +88,18 @@ class FirestoreSyncRepository(
                 "tone" to aiSettings.tone.name,
                 "systemPrompt" to aiSettings.systemPrompt,
                 "addAiSignature" to aiSettings.addAiSignature,
-                "knowledgeSpreadsheetUrls" to aiSettings.knowledgeSpreadsheetUrls
+                "knowledgeSpreadsheetUrls" to aiSettings.knowledgeSpreadsheetUrls,
+                "assistantName" to aiSettings.assistantName,
+                "ownerName" to aiSettings.ownerName,
+                "greetingEnabled" to aiSettings.greetingEnabled,
+                "greetingTemplate" to aiSettings.greetingTemplate,
+                "greetOnlyOnFirstContact" to aiSettings.greetOnlyOnFirstContact,
+                "greetingInactivityHours" to aiSettings.greetingInactivityHours,
+                "handoffEnabled" to aiSettings.handoffEnabled,
+                "handoffMessage" to aiSettings.handoffMessage,
+                "handoffHumanKeywords" to aiSettings.handoffHumanKeywords,
+                "handoffAutoResumeHours" to aiSettings.handoffAutoResumeHours,
+                "handoffNotifyOnTransfer" to aiSettings.handoffNotifyOnTransfer
             )
             backupData["aiSettings"] = aiMap
 
@@ -205,6 +216,14 @@ class FirestoreSyncRepository(
                     ?.distinct()
                     ?: emptyList()
 
+                @Suppress("UNCHECKED_CAST")
+                val handoffKeywords = (aiMap["handoffHumanKeywords"] as? List<*>)
+                    ?.mapNotNull { it as? String }
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotBlank() }
+                    ?.distinct()
+                    ?: com.example.domain.ai.AiAssistantSettings.DEFAULT_HANDOFF_KEYWORDS
+
                 settingsRepository.updateAiAssistantSettings(
                     com.example.domain.ai.AiAssistantSettings(
                         aiTriggersEnabled = aiMap["aiTriggersEnabled"] as? Boolean ?: true,
@@ -216,7 +235,22 @@ class FirestoreSyncRepository(
                         systemPrompt = (aiMap["systemPrompt"] as? String)?.ifBlank { null }
                             ?: com.example.domain.ai.AiAssistantSettings.DEFAULT_SYSTEM_PROMPT,
                         addAiSignature = aiMap["addAiSignature"] as? Boolean ?: false,
-                        knowledgeSpreadsheetUrls = sheets
+                        knowledgeSpreadsheetUrls = sheets,
+                        assistantName = (aiMap["assistantName"] as? String)?.ifBlank { null }
+                            ?: com.example.domain.ai.AiAssistantSettings.DEFAULT_ASSISTANT_NAME,
+                        ownerName = (aiMap["ownerName"] as? String)?.ifBlank { null }
+                            ?: com.example.domain.ai.AiAssistantSettings.DEFAULT_OWNER_NAME,
+                        greetingEnabled = aiMap["greetingEnabled"] as? Boolean ?: true,
+                        greetingTemplate = (aiMap["greetingTemplate"] as? String)?.ifBlank { null }
+                            ?: com.example.domain.ai.AiAssistantSettings.DEFAULT_GREETING_TEMPLATE,
+                        greetOnlyOnFirstContact = aiMap["greetOnlyOnFirstContact"] as? Boolean ?: true,
+                        greetingInactivityHours = (aiMap["greetingInactivityHours"] as? Number)?.toInt() ?: 24,
+                        handoffEnabled = aiMap["handoffEnabled"] as? Boolean ?: true,
+                        handoffMessage = (aiMap["handoffMessage"] as? String)?.ifBlank { null }
+                            ?: com.example.domain.ai.AiAssistantSettings.DEFAULT_HANDOFF_MESSAGE,
+                        handoffHumanKeywords = handoffKeywords,
+                        handoffAutoResumeHours = (aiMap["handoffAutoResumeHours"] as? Number)?.toInt() ?: 24,
+                        handoffNotifyOnTransfer = aiMap["handoffNotifyOnTransfer"] as? Boolean ?: true
                     )
                 )
             }

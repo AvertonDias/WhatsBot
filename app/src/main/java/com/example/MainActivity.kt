@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -24,6 +25,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -40,6 +43,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.ai.configureAppCheck
+import com.example.automation.HandoffNotifier
 import com.example.ui.auth.AuthScreen
 import com.example.ui.auth.AuthViewModel
 import com.example.ui.conversations.ConversationDetailScreen
@@ -76,9 +80,12 @@ class MainActivity : ComponentActivity() {
     private val settingsViewModel by viewModels<SettingsViewModel>()
     private val authViewModel by viewModels<AuthViewModel>()
 
+    private var pendingHandoffConversationId by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         configureAppCheck(this, intent)
+        pendingHandoffConversationId = intent?.getStringExtra(HandoffNotifier.EXTRA_HANDOFF_CONVERSATION_ID)
         enableEdgeToEdge()
 
         setContent {
@@ -92,9 +99,20 @@ class MainActivity : ComponentActivity() {
                     autoReplyWebViewModel = autoReplyWebViewModel,
                     multiDeviceViewModel = multiDeviceViewModel,
                     settingsViewModel = settingsViewModel,
-                    authViewModel = authViewModel
+                    authViewModel = authViewModel,
+                    pendingHandoffConversationId = pendingHandoffConversationId,
+                    onConsumePendingHandoff = { pendingHandoffConversationId = null }
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val convId = intent.getStringExtra(HandoffNotifier.EXTRA_HANDOFF_CONVERSATION_ID)
+        if (!convId.isNullOrBlank()) {
+            pendingHandoffConversationId = convId
         }
     }
 }
@@ -109,7 +127,9 @@ fun MainAppContent(
     autoReplyWebViewModel: AutoReplyWebViewModel,
     multiDeviceViewModel: MultiDeviceViewModel,
     settingsViewModel: SettingsViewModel,
-    authViewModel: AuthViewModel
+    authViewModel: AuthViewModel,
+    pendingHandoffConversationId: String? = null,
+    onConsumePendingHandoff: () -> Unit = {}
 ) {
     val navController = rememberNavController()
     val context = LocalContext.current
@@ -140,6 +160,22 @@ fun MainAppContent(
         if (!isLoggedIn && currentRoute != null && currentRoute != Screen.Splash.route && currentRoute != Screen.Auth.route) {
             navController.navigate(Screen.Auth.route) {
                 popUpTo(0) { inclusive = true }
+            }
+        }
+    }
+
+    // Abre a conversa transferida quando o usuário toca na notificação de atendimento humano
+    LaunchedEffect(pendingHandoffConversationId, isLoggedIn, currentRoute) {
+        val targetConvId = pendingHandoffConversationId
+        if (!targetConvId.isNullOrBlank() &&
+            isLoggedIn &&
+            currentRoute != null &&
+            currentRoute != Screen.Splash.route &&
+            currentRoute != Screen.Auth.route
+        ) {
+            onConsumePendingHandoff()
+            navController.navigate(Screen.ConversationDetail.createRoute(targetConvId)) {
+                launchSingleTop = true
             }
         }
     }

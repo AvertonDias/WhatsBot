@@ -28,8 +28,11 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SmartToy
+import androidx.compose.material.icons.filled.SupportAgent
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -46,6 +49,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -56,6 +60,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
@@ -78,6 +83,14 @@ fun ConversationDetailScreen(
     val messages by viewModel.getMessagesForConversation(conversationId)
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val aiSuggestionState by viewModel.aiSuggestionState.collectAsStateWithLifecycle()
+    val activeHandoffs by viewModel.activeHandoffs.collectAsStateWithLifecycle()
+    val activeHandoff = remember(activeHandoffs, conversationId) {
+        activeHandoffs.firstOrNull {
+            it.conversationKey.equals(conversationId, ignoreCase = true) ||
+                it.contactIdentifier.equals(conversationId, ignoreCase = true) ||
+                it.displayName.equals(conversationId, ignoreCase = true)
+        }
+    }
 
     val listState = rememberLazyListState()
     val clipboardManager = LocalClipboardManager.current
@@ -85,6 +98,10 @@ fun ConversationDetailScreen(
     val scope = rememberCoroutineScope()
     var extraInstruction by remember { mutableStateOf("") }
     var showAiHelper by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        viewModel.purgeExpiredHandoffs()
+    }
 
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
@@ -346,16 +363,90 @@ fun ConversationDetailScreen(
             }
         }
     ) { innerPadding ->
-        LazyColumn(
-            state = listState,
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            items(messages, key = { it.id }) { message ->
-                ChatBubble(message = message)
+            if (activeHandoff != null) {
+                Surface(
+                    color = Color(0xFFFFFBEB),
+                    tonalElevation = 2.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("conversation_handoff_banner")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.SupportAgent,
+                                contentDescription = null,
+                                tint = Color(0xFFB45309),
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Atendimento humano ativo — o bot está pausado nesta conversa",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    color = Color(0xFF92400E)
+                                )
+                                Text(
+                                    text = "Motivo: ${activeHandoff.reason.label}",
+                                    fontSize = 11.sp,
+                                    color = Color(0xFF78350F)
+                                )
+                            }
+                        }
+
+                        Button(
+                            onClick = {
+                                viewModel.resumeBot(activeHandoff.contactIdentifier)
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Bot retomado nesta conversa!")
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .testTag("detail_resume_bot_button"),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFFD97706),
+                                contentColor = Color.White
+                            )
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Retomar bot", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                items(messages, key = { it.id }) { message ->
+                    ChatBubble(message = message)
+                }
             }
         }
     }
