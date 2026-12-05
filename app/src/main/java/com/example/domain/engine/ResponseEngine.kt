@@ -4,6 +4,7 @@ import com.example.domain.model.AutomationRule
 import com.example.domain.model.IncomingMessage
 import com.example.domain.model.MenuDefinition
 import com.example.domain.model.Reply
+import com.example.domain.spreadsheet.SpreadsheetLookupResult
 import com.example.domain.spreadsheet.SpreadsheetLookupService
 import com.example.utils.VariableResolver
 import kotlin.random.Random
@@ -43,6 +44,37 @@ class ResponseEngine(private val context: android.content.Context? = null) {
             null
         }
 
+        if (spreadsheetResult != null && spreadsheetResult.isAmbiguous && spreadsheetResult.ambiguousCandidates.isNotEmpty()) {
+            val delaySeconds = calculateDelaySeconds(rule.delayMin, rule.delayMax)
+            return Reply(
+                text = SpreadsheetLookupService.formatDisambiguationMessage(spreadsheetResult.ambiguousCandidates),
+                delayMs = delaySeconds * 1000L,
+                pendingDisambiguationCandidates = spreadsheetResult.ambiguousCandidates
+            )
+        }
+
+        return resolveForResult(rule, message, spreadsheetResult, nowTimestamp)
+    }
+
+    /**
+     * Resolve o template da regra para um candidato escolhido após desambiguação.
+     */
+    fun resolveForChosenCandidate(
+        rule: AutomationRule,
+        originalMessage: IncomingMessage,
+        chosenResult: SpreadsheetLookupResult,
+        nowTimestamp: Long = System.currentTimeMillis()
+    ): Reply {
+        return resolveForResult(rule, originalMessage, chosenResult, nowTimestamp)
+    }
+
+    private fun resolveForResult(
+        rule: AutomationRule,
+        message: IncomingMessage,
+        spreadsheetResult: SpreadsheetLookupResult?,
+        nowTimestamp: Long
+    ): Reply {
+        val isMenu = rule.responseType.equals("MENU", ignoreCase = true)
         val template = if (isMenu) {
             val menu = MenuDefinition.fromJson(rule.menuData.ifBlank { rule.responseText })
             menu.formatForWhatsApp()
@@ -101,4 +133,3 @@ class ResponseEngine(private val context: android.content.Context? = null) {
         return Random.nextInt(min, max + 1)
     }
 }
-

@@ -28,12 +28,16 @@ data class SpreadsheetLookupResult(
     val resultValue: String? = null,
     val columnValues: Map<String, String> = emptyMap(),
     val multipleResults: List<String> = emptyList(),
-    val mappingUsed: SpreadsheetMapping? = null
+    val mappingUsed: SpreadsheetMapping? = null,
+    val isAmbiguous: Boolean = false,
+    val ambiguousQuery: String? = null,
+    val ambiguousCandidates: List<SpreadsheetLookupResult> = emptyList()
 )
 
 data class KnowledgeSpreadsheetStatus(
     val urlOrSource: String,
     val success: Boolean,
+    val name: String? = null,
     val rowCount: Int = 0,
     val headers: List<String> = emptyList(),
     val errorMessage: String? = null
@@ -43,7 +47,8 @@ object SpreadsheetLookupService {
 
     private data class CachedSheet(
         val csvContent: String,
-        val fetchedAtMs: Long
+        val fetchedAtMs: Long,
+        val sheetName: String? = null
     )
 
     private val multiSheetCache = ConcurrentHashMap<String, CachedSheet>()
@@ -201,6 +206,128 @@ Andrade,Rosálina,4679-6209,-
         return "https://docs.google.com/spreadsheets/d/$sheetId/export?format=csv$gidSuffix"
     }
 
+    fun getCachedSpreadsheetName(urlOrSource: String): String? {
+        val trimmed = urlOrSource.trim()
+        if (trimmed.isBlank()) return null
+        val fetchUrl = resolveGoogleSheetsCsvUrl(trimmed)
+        return multiSheetCache[fetchUrl]?.sheetName
+            ?: extractFilenameFromUrl(trimmed)
+    }
+
+    internal fun parseSpreadsheetNameFromContentDisposition(contentDisposition: String?): String? {
+        if (contentDisposition.isNullOrBlank()) return null
+
+        val utf8Match = Regex("""filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\r\n]+)""")
+            .find(contentDisposition)
+        val rawName = if (utf8Match != null) {
+            runCatching {
+                java.net.URLDecoder.decode(utf8Match.groupValues[1].trim().removeSurrounding("\""), "UTF-8")
+            }.getOrNull()
+        } else {
+            val quotedMatch = Regex("""filename\s*=\s*"([^"]+)"""", RegexOption.IGNORE_CASE)
+                .find(contentDisposition)
+            val plainMatch = Regex("""filename\s*=\s*([^;\r\n]+)""", RegexOption.IGNORE_CASE)
+                .find(contentDisposition)
+            (quotedMatch?.groupValues?.get(1) ?: plainMatch?.groupValues?.get(1))?.trim()?.removeSurrounding("\"")
+        }
+
+        return cleanExtractedSpreadsheetName(rawName)
+    }
+
+    internal fun extractFilenameFromUrl(url: String): String? {
+        val trimmed = url.trim()
+        if (!trimmed.startsWith("http://", ignoreCase = true) && !trimmed.startsWith("https://", ignoreCase = true)) {
+            return null
+        }
+        return runCatching {
+            val uri = java.net.URI(trimmed)
+            val path = uri.path.orEmpty()
+            val lastSegment = path.substringAfterLast('/').trim()
+            if (lastSegment.endsWith(".csv", ignoreCase = true) ||
+                lastSegment.endsWith(".tsv", ignoreCase = true) ||
+                lastSegment.endsWith(".txt", ignoreCase = true)
+            ) {
+                val decoded = java.net.URLDecoder.decode(lastSegment, "UTF-8")
+                cleanExtractedSpreadsheetName(decoded)
+            } else {
+                null
+            }
+        }.getOrNull()
+    }
+
+    internal fun parseTitleFromHtml(html: String?): String? {
+        if (html.isNullOrBlank()) return null
+        val match = Regex("""<title[^>]*>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            .find(html) ?: return null
+        val rawTitle = match.groupValues[1]
+            .replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace(Regex("""&#(\d+);""")) { m ->
+                m.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: m.value
+            }
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+        val stripped = rawTitle
+            .replace(Regex("""\s*[-–—]\s*(?:Planilhas Google|Google Sheets|Google Drive)\s*$""", RegexOption.IGNORE_CASE), "")
+            .trim()
+        val lower = stripped.lowercase()
+        if (stripped.isBlank() ||
+            lower in setOf("google sheets", "planilhas google", "google drive", "sign in", "fazer login", "error", "erro")
+        ) {
+            return null
+        }
+        return stripped
+    }
+
+    internal fun cleanExtractedSpreadsheetName(rawName: String?): String? {
+        if (rawName.isNullOrBlank()) return null
+        var cleaned = rawName.trim()
+            .replace(Regex("""\.(?:csv|tsv|txt)$""", RegexOption.IGNORE_CASE), "")
+            .trim()
+
+        // Remove sufixo padrão de aba (" - Página1" / " - Sheet1") preservando nomes customizados de abas
+        val withoutDefaultTab = cleaned
+            .replace(Regex("""\s+-\s+(?:P[áa]gina|Sheet)\s*1$""", RegexOption.IGNORE_CASE), "")
+            .trim()
+        if (withoutDefaultTab.isNotBlank()) {
+            cleaned = withoutDefaultTab
+        }
+
+        val lower = cleaned.lowercase()
+        if (cleaned.isBlank() || lower in setOf("export", "pub", "download", "spreadsheet", "sheet")) {
+            return null
+        }
+        return cleaned
+    }
+
+    private fun fetchGoogleSheetsHtmlTitle(rawUrl: String): String? {
+        if (!rawUrl.contains("docs.google.com/spreadsheets", ignoreCase = true)) return null
+        val metadataUrl = when {
+            rawUrl.contains("/spreadsheets/d/e/", ignoreCase = true) -> {
+                rawUrl.replace(Regex("""pub\?.*$""", RegexOption.IGNORE_CASE), "pubhtml")
+            }
+            else -> {
+                val sheetId = Regex("""/d/([a-zA-Z0-9-_]+)""").find(rawUrl)?.groupValues?.get(1) ?: return null
+                "https://docs.google.com/spreadsheets/d/$sheetId/edit"
+            }
+        }
+        return runCatching {
+            val req = Request.Builder()
+                .url(metadataUrl)
+                .header("User-Agent", "WhatsBot-Android/1.0")
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val html = resp.body?.string()?.take(16_384) ?: return@use null
+                parseTitleFromHtml(html)
+            }
+        }.getOrNull()
+    }
+
     suspend fun fetchSpreadsheetCsvStrict(
         urlOrContent: String,
         forceRefresh: Boolean = false
@@ -248,7 +375,12 @@ Andrade,Rosálina,4679-6209,-
                 if (body.isBlank()) {
                     return@withContext Result.failure(Exception("A planilha retornou conteúdo vazio."))
                 }
-                multiSheetCache[fetchUrl] = CachedSheet(body, now)
+                val previousName = multiSheetCache[fetchUrl]?.sheetName
+                val resolvedName = parseSpreadsheetNameFromContentDisposition(response.header("Content-Disposition"))
+                    ?: previousName
+                    ?: fetchGoogleSheetsHtmlTitle(trimmed)
+                    ?: extractFilenameFromUrl(trimmed)
+                multiSheetCache[fetchUrl] = CachedSheet(body, now, resolvedName)
                 Result.success(body)
             }
         } catch (e: Exception) {
@@ -578,93 +710,171 @@ Andrade,Rosálina,4679-6209,-
             }
         }
 
-        // Search candidate queries
-        val candidateQueries = mutableListOf<String>()
-        if (senderName.isNotBlank()) candidateQueries.add(senderName.trim())
-
+        // Prepara consultas candidatas: prioriza nome explicitamente pedido na mensagem antes do remetente
         val cleanedMessage = messageText
-            .replace(Regex("(?i)qual\\s+(é\\s+|e\\s+)?(o\\s+|meu\\s+)?pin(\\s+de|\\s+do|\\s+da)?"), "")
-            .replace(Regex("(?i)meu\\s+pin"), "")
-            .replace(Regex("(?i)ver\\s+pin"), "")
-            .replace(Regex("(?i)pin"), "")
+            .replace(Regex("(?i)qual\\s+(?:é|e)?\\s*(?:o\\s+|a\\s+|meu\\s+|minha\\s+)?(?:pin|c[oó]digo|id)(\\s+(?:de|do|da|dos|das))?"), "")
+            .replace(Regex("(?i)\\b(?:meu|minha|ver|pegar|quero|preciso|manda|envia|qual)\\b"), "")
+            .replace(Regex("(?i)\\b(?:pin|c[oó]digo|codigo)\\b"), "")
+            .replace(Regex("[?!.,;:]+"), " ")
+            .trim()
+            .replace(Regex("(?i)^(?:de|do|da|dos|das|para|pra|o|a)\\s+"), "")
             .trim()
 
-        if (cleanedMessage.isNotBlank()) candidateQueries.add(cleanedMessage)
-        if (messageText.isNotBlank() && !candidateQueries.contains(messageText.trim())) {
+        val genericStopWords = setOf(
+            "meu", "minha", "pin", "codigo", "id", "congregacao", "oi", "ola", "bom", "dia",
+            "boa", "tarde", "noite", "favor", "por", "ajuda", "obrigado", "obrigada"
+        )
+        val cleanedNorm = TextNormalizer.normalize(cleanedMessage)
+        val hasExplicitQueryInMsg = cleanedMessage.length >= 2 && cleanedNorm !in genericStopWords
+
+        val candidateQueries = mutableListOf<String>()
+        if (hasExplicitQueryInMsg) {
+            candidateQueries.add(cleanedMessage)
+        }
+        if (senderName.isNotBlank() && !candidateQueries.any { it.equals(senderName.trim(), ignoreCase = true) }) {
+            candidateQueries.add(senderName.trim())
+        }
+        if (messageText.isNotBlank() && !candidateQueries.any { it.equals(messageText.trim(), ignoreCase = true) }) {
             candidateQueries.add(messageText.trim())
         }
 
         val mappings = parseMappings(idColumn, resultColumn)
 
-        // PRIORITY 1: Check user's configured search mappings (e.g. Busca B -> Resultado C e B; Busca A -> Resultado B)
-        for (mapping in mappings) {
-            if (mapping.searchColumn.isNotBlank()) {
-                val searchColIdx = getColumnIndex(mapping.searchColumn, headers)
-                if (searchColIdx != null) {
-                    for (m in members) {
-                        val cellVal = m.parts.getOrNull(searchColIdx) ?: ""
-                        if (cellVal.isBlank()) continue
-
-                        val normCell = TextNormalizer.normalize(cellVal)
-                        val digitsCell = cellVal.filter { it.isDigit() }
-
-                        val isMatch = candidateQueries.any { query ->
-                            val normQ = TextNormalizer.normalize(query)
-                            val digitsQ = query.filter { it.isDigit() }
-
-                            normCell.equals(normQ, ignoreCase = true) ||
-                            normCell.contains(normQ) ||
-                            normQ.contains(normCell) ||
-                            (digitsCell.length >= 3 && digitsCell == digitsQ) ||
-                            (normCell.length >= 3 && normQ.split(" ").any { it == normCell })
-                        }
-
-                        if (isMatch) {
-                            val resultValues = mutableListOf<String>()
-                            // Collect from matched mapping
-                            for (tok in parseResultColumnList(mapping.resultColumns)) {
-                                val rIdx = getColumnIndex(tok, headers)
-                                if (rIdx != null) {
-                                    val rVal = m.parts.getOrNull(rIdx) ?: ""
-                                    if (rVal.isNotBlank() && !resultValues.contains(rVal)) resultValues.add(rVal)
-                                }
-                            }
-                            // Also collect from other configured mappings if present
-                            for (otherMap in mappings) {
-                                if (otherMap != mapping && otherMap.resultColumns.isNotBlank()) {
-                                    for (tok in parseResultColumnList(otherMap.resultColumns)) {
-                                        val rIdx = getColumnIndex(tok, headers)
-                                        if (rIdx != null) {
-                                            val rVal = m.parts.getOrNull(rIdx) ?: ""
-                                            if (rVal.isNotBlank() && !resultValues.contains(rVal)) resultValues.add(rVal)
-                                        }
-                                    }
-                                }
-                            }
-
-                            val combinedResult = if (resultValues.isNotEmpty()) {
-                                resultValues.joinToString(", ")
-                            } else {
-                                cellVal
-                            }
-
-                            return SpreadsheetLookupResult(
-                                found = true,
-                                matchedRow = m.byHeader,
-                                columnValues = m.byLetter,
-                                multipleResults = resultValues,
-                                resultValue = combinedResult,
-                                pin = m.pin.ifBlank { combinedResult },
-                                congregacaoId = congregacaoId,
-                                pinCongregacao = pinCongregacao,
-                                firstName = m.firstName,
-                                lastName = m.lastName,
-                                fullName = m.fullName.ifBlank { cellVal },
-                                rawDetails = "Busca coluna ${mapping.searchColumn}: $combinedResult",
-                                mappingUsed = mapping
-                            )
+        fun buildMappingResult(m: MemberRow, mapping: SpreadsheetMapping): SpreadsheetLookupResult {
+            val resultValues = mutableListOf<String>()
+            for (tok in parseResultColumnList(mapping.resultColumns)) {
+                val rIdx = getColumnIndex(tok, headers)
+                if (rIdx != null) {
+                    val rVal = m.parts.getOrNull(rIdx) ?: ""
+                    if (rVal.isNotBlank() && !resultValues.contains(rVal)) resultValues.add(rVal)
+                }
+            }
+            for (otherMap in mappings) {
+                if (otherMap != mapping && otherMap.resultColumns.isNotBlank()) {
+                    for (tok in parseResultColumnList(otherMap.resultColumns)) {
+                        val rIdx = getColumnIndex(tok, headers)
+                        if (rIdx != null) {
+                            val rVal = m.parts.getOrNull(rIdx) ?: ""
+                            if (rVal.isNotBlank() && !resultValues.contains(rVal)) resultValues.add(rVal)
                         }
                     }
+                }
+            }
+            val cellVal = getColumnIndex(mapping.searchColumn, headers)
+                ?.let { m.parts.getOrNull(it) }
+                .orEmpty()
+            val combinedResult = if (resultValues.isNotEmpty()) {
+                resultValues.joinToString(", ")
+            } else {
+                cellVal
+            }
+            return SpreadsheetLookupResult(
+                found = true,
+                matchedRow = m.byHeader,
+                columnValues = m.byLetter,
+                multipleResults = resultValues,
+                resultValue = combinedResult,
+                pin = m.pin.ifBlank { combinedResult },
+                congregacaoId = congregacaoId,
+                pinCongregacao = pinCongregacao,
+                firstName = m.firstName,
+                lastName = m.lastName,
+                fullName = m.fullName.ifBlank { cellVal },
+                rawDetails = "Busca coluna ${mapping.searchColumn}: $combinedResult",
+                mappingUsed = mapping
+            )
+        }
+
+        fun findExactFullNameMatches(query: String): List<MemberRow> {
+            val normQ = TextNormalizer.normalize(query)
+            if (normQ.length < 3) return emptyList()
+            return members.filter { m ->
+                val normFull = TextNormalizer.normalize(m.fullName)
+                val normInverted = TextNormalizer.normalize("${m.lastName} ${m.firstName}")
+                val normComma = TextNormalizer.normalize("${m.lastName}, ${m.firstName}")
+                normFull.isNotBlank() && (
+                    normFull == normQ ||
+                        normInverted == normQ ||
+                        normComma == normQ ||
+                        (normFull.contains(" ") && normQ.contains(normFull))
+                    )
+            }
+        }
+
+        // PRIORITY 1: Check user's configured search mappings (sem adivinhar quando houver múltiplos homônimos)
+        for (query in candidateQueries) {
+            val exactFull = findExactFullNameMatches(query)
+            if (exactFull.size == 1) {
+                val primaryMap = mappings.firstOrNull()
+                return if (primaryMap != null) {
+                    buildMappingResult(exactFull.first(), primaryMap)
+                } else {
+                    SpreadsheetLookupResult(found = false, congregacaoId = congregacaoId, pinCongregacao = pinCongregacao)
+                }
+            } else if (exactFull.size > 1) {
+                val primaryMap = mappings.firstOrNull()
+                val candidates = if (primaryMap != null) {
+                    exactFull.map { buildMappingResult(it, primaryMap) }
+                } else {
+                    emptyList()
+                }
+                return SpreadsheetLookupResult(
+                    found = false,
+                    congregacaoId = congregacaoId,
+                    pinCongregacao = pinCongregacao,
+                    isAmbiguous = true,
+                    ambiguousQuery = query,
+                    ambiguousCandidates = candidates,
+                    mappingUsed = primaryMap
+                )
+            }
+
+            for (mapping in mappings) {
+                if (mapping.searchColumn.isBlank()) continue
+                val searchColIdx = getColumnIndex(mapping.searchColumn, headers) ?: continue
+
+                val normQ = TextNormalizer.normalize(query)
+                val digitsQ = query.filter { it.isDigit() }
+                if (normQ.isBlank() && digitsQ.isBlank()) continue
+
+                val exactCellMatches = mutableListOf<MemberRow>()
+                val partialCellMatches = mutableListOf<MemberRow>()
+
+                for (m in members) {
+                    val cellVal = m.parts.getOrNull(searchColIdx) ?: ""
+                    if (cellVal.isBlank()) continue
+
+                    val normCell = TextNormalizer.normalize(cellVal)
+                    val digitsCell = cellVal.filter { it.isDigit() }
+
+                    val isExact = normCell.equals(normQ, ignoreCase = true) ||
+                        (digitsCell.length >= 3 && digitsCell == digitsQ)
+                    val isPartial = !isExact && (
+                        (normQ.length >= 2 && normCell.contains(normQ)) ||
+                            (normCell.length >= 3 && normQ.contains(normCell)) ||
+                            (normCell.length >= 3 && normQ.split(" ").any { it == normCell })
+                        )
+
+                    if (isExact) {
+                        exactCellMatches.add(m)
+                    } else if (isPartial) {
+                        partialCellMatches.add(m)
+                    }
+                }
+
+                val effectiveMatches = if (exactCellMatches.isNotEmpty()) exactCellMatches else partialCellMatches
+                if (effectiveMatches.size == 1) {
+                    return buildMappingResult(effectiveMatches.first(), mapping)
+                } else if (effectiveMatches.size > 1) {
+                    return SpreadsheetLookupResult(
+                        found = false,
+                        congregacaoId = congregacaoId,
+                        pinCongregacao = pinCongregacao,
+                        isAmbiguous = true,
+                        ambiguousQuery = query,
+                        ambiguousCandidates = effectiveMatches.map { buildMappingResult(it, mapping) },
+                        mappingUsed = mapping
+                    )
                 }
             }
         }
@@ -715,40 +925,74 @@ Andrade,Rosálina,4679-6209,-
         }
 
         // Exact match by Full Name or "LastName, FirstName"
-        for (m in members) {
+        val exactFullSenderOrMsg = members.filter { m ->
             val normFull = TextNormalizer.normalize(m.fullName)
             val normInverted = TextNormalizer.normalize("${m.lastName} ${m.firstName}")
             val normComma = TextNormalizer.normalize("${m.lastName}, ${m.firstName}")
 
-            if (normFull.isNotBlank() && (normFull == normalizedSender || normalizedSender.contains(normFull) || normInverted == normalizedSender || normComma == normalizedSender)) {
-                return buildResult(m, "Correspondência exata por nome: ${m.fullName}")
-            }
+            (normFull.isNotBlank() && (normFull == normalizedSender || normalizedSender.contains(normFull) || normInverted == normalizedSender || normComma == normalizedSender)) ||
+                (normFull.length > 3 && normalizedMsg.contains(normFull))
+        }
+        if (exactFullSenderOrMsg.size == 1) {
+            return buildResult(exactFullSenderOrMsg.first(), "Correspondência exata por nome: ${exactFullSenderOrMsg.first().fullName}")
+        } else if (exactFullSenderOrMsg.size > 1) {
+            return SpreadsheetLookupResult(
+                found = false,
+                congregacaoId = congregacaoId,
+                pinCongregacao = pinCongregacao,
+                isAmbiguous = true,
+                ambiguousQuery = senderName.ifBlank { messageText },
+                ambiguousCandidates = exactFullSenderOrMsg.map { buildResult(it, "Múltiplas correspondências exatas") },
+                mappingUsed = mappings.firstOrNull()
+            )
         }
 
-        // Search if member name is explicitly mentioned in message text
-        for (m in members) {
-            val normFull = TextNormalizer.normalize(m.fullName)
-            if (normFull.length > 3 && normalizedMsg.contains(normFull)) {
-                return buildResult(m, "Correspondência no texto da mensagem: ${m.fullName}")
-            }
-        }
-
-        // Match by First Name + Partial Last Name
+        // Match by First Name + Partial Last Name (sem adivinhar quando houver múltiplos homônimos)
         for (query in candidateQueries) {
             val normQuery = TextNormalizer.normalize(query)
+            if (normQuery.length < 2) continue
+
+            val exactFirstMatches = members.filter { m ->
+                val normFirst = TextNormalizer.normalize(m.firstName)
+                normFirst.length >= 2 && (normFirst == normQuery || normQuery.split(" ").any { it == normFirst })
+            }
+            if (exactFirstMatches.size == 1) {
+                val best = exactFirstMatches.first()
+                return buildResult(best, "Correspondência por primeiro nome: ${best.fullName}")
+            } else if (exactFirstMatches.size > 1) {
+                return SpreadsheetLookupResult(
+                    found = false,
+                    congregacaoId = congregacaoId,
+                    pinCongregacao = pinCongregacao,
+                    isAmbiguous = true,
+                    ambiguousQuery = query,
+                    ambiguousCandidates = exactFirstMatches.map { buildResult(it, "Homônimo: ${it.fullName}") },
+                    mappingUsed = mappings.firstOrNull()
+                )
+            }
+
             val matchingMembers = members.filter { m ->
                 val normFirst = TextNormalizer.normalize(m.firstName)
                 val normLast = TextNormalizer.normalize(m.lastName)
                 val normFull = TextNormalizer.normalize(m.fullName)
 
                 normFull.contains(normQuery) || normQuery.contains(normFull) ||
-                    (normFirst.length >= 3 && normQuery.contains(normFirst) && (normLast.isBlank() || normQuery.contains(normLast))) ||
-                    (normFirst.length >= 3 && normQuery.split(" ").any { it == normFirst })
+                    (normFirst.length >= 3 && normQuery.contains(normFirst) && (normLast.isBlank() || normQuery.contains(normLast)))
             }
 
-            if (matchingMembers.isNotEmpty()) {
+            if (matchingMembers.size == 1) {
                 val best = matchingMembers.first()
                 return buildResult(best, "Correspondência por aproximação: ${best.fullName}")
+            } else if (matchingMembers.size > 1) {
+                return SpreadsheetLookupResult(
+                    found = false,
+                    congregacaoId = congregacaoId,
+                    pinCongregacao = pinCongregacao,
+                    isAmbiguous = true,
+                    ambiguousQuery = query,
+                    ambiguousCandidates = matchingMembers.map { buildResult(it, "Homônimo: ${it.fullName}") },
+                    mappingUsed = mappings.firstOrNull()
+                )
             }
         }
 
@@ -758,6 +1002,19 @@ Andrade,Rosálina,4679-6209,-
             pinCongregacao = pinCongregacao,
             fullName = senderName.ifBlank { null }
         )
+    }
+
+    fun formatDisambiguationMessage(candidates: List<SpreadsheetLookupResult>): String {
+        val listText = candidates.take(25).mapIndexed { index, item ->
+            val displayName = item.fullName?.takeIf { it.isNotBlank() }
+                ?: listOfNotNull(item.firstName, item.lastName)
+                    .filter { it.isNotBlank() }
+                    .joinToString(" ")
+                    .trim()
+                    .ifBlank { "Opção ${index + 1}" }
+            "${index + 1} - $displayName"
+        }.joinToString("\n")
+        return "Encontrei mais de uma pessoa com esse nome:\n\n$listText\n\nDigite o número correspondente à pessoa desejada."
     }
 
     /**
@@ -1026,25 +1283,61 @@ Andrade,Rosálina,4679-6209,-
         return rows
     }
 
-    private fun parseTableRows(csvText: String): Pair<List<String>, List<List<String>>> {
-        if (csvText.isBlank()) return emptyList<String>() to emptyList()
+    private fun parseTableRowsWithMetadata(csvText: String): Triple<List<String>, List<List<String>>, List<String>> {
+        if (csvText.isBlank()) return Triple(emptyList(), emptyList(), emptyList())
         val sep = detectCsvSeparator(csvText)
         val parsed = parseAllCsvRows(csvText, sep)
-        if (parsed.isEmpty()) return emptyList<String>() to emptyList()
-        val headers = parsed.first().mapIndexed { idx, h -> h.ifBlank { "Coluna_${getColumnLetter(idx)}" } }
-        val rows = parsed.drop(1)
+        if (parsed.isEmpty()) return Triple(emptyList(), emptyList(), emptyList())
+
+        var headerIdx = 0
+        val firstRowNorm = TextNormalizer.normalize(parsed[0].joinToString(" "))
+        val startsWithMetadata = firstRowNorm.contains("congregacao id") ||
+            firstRowNorm.contains("pin da congregacao") ||
+            firstRowNorm.contains("todos os grupos")
+
+        if (startsWithMetadata) {
+            for (i in 1 until minOf(parsed.size, 10)) {
+                val hasHeaderCell = parsed[i].any { cell ->
+                    val nc = TextNormalizer.normalize(cell).trim()
+                    nc == "sobrenome" || nc == "primeiro nome"
+                }
+                if (hasHeaderCell) {
+                    headerIdx = i
+                    break
+                }
+            }
+        }
+
+        val metadataLines = if (headerIdx > 0) {
+            parsed.take(headerIdx).mapNotNull { row ->
+                val nonEmpty = row.map { it.trim() }.filter { it.isNotBlank() }
+                if (nonEmpty.isEmpty()) null else nonEmpty.joinToString(": ")
+            }
+        } else {
+            emptyList()
+        }
+
+        val headers = parsed[headerIdx].mapIndexed { idx, h -> h.ifBlank { "Coluna_${getColumnLetter(idx)}" } }
+        val rows = parsed.drop(headerIdx + 1)
+        return Triple(headers, rows, metadataLines)
+    }
+
+    private fun parseTableRows(csvText: String): Pair<List<String>, List<List<String>>> {
+        val (headers, rows, _) = parseTableRowsWithMetadata(csvText)
         return headers to rows
     }
 
     suspend fun inspectKnowledgeSpreadsheets(urls: List<String>): List<KnowledgeSpreadsheetStatus> = withContext(Dispatchers.IO) {
-        urls.map { it.trim() }.filter { it.isNotBlank() }.distinct().map { url ->
+        urls.map { it.trim() }.filter { it.isNotBlank() }.distinct().mapIndexed { index, url ->
             val res = fetchSpreadsheetCsvStrict(url, forceRefresh = true)
             res.fold(
                 onSuccess = { csv ->
                     val (headers, rows) = parseTableRows(csv)
+                    val resolvedName = getCachedSpreadsheetName(url)
                     KnowledgeSpreadsheetStatus(
                         urlOrSource = url,
                         success = true,
+                        name = resolvedName,
                         rowCount = rows.size,
                         headers = headers.filter { it.isNotBlank() }
                     )
@@ -1053,6 +1346,7 @@ Andrade,Rosálina,4679-6209,-
                     KnowledgeSpreadsheetStatus(
                         urlOrSource = url,
                         success = false,
+                        name = getCachedSpreadsheetName(url),
                         errorMessage = err.localizedMessage ?: "Erro ao ler planilha."
                     )
                 }
@@ -1067,16 +1361,23 @@ Andrade,Rosálina,4679-6209,-
     suspend fun buildKnowledgeContextForAi(
         urls: List<String>,
         messageText: String,
-        senderName: String? = null
+        senderName: String? = null,
+        extraSearchHint: String = ""
     ): String = withContext(Dispatchers.IO) {
         val cleanUrls = urls.map { it.trim() }.filter { it.isNotBlank() }.distinct()
         if (cleanUrls.isEmpty()) return@withContext ""
 
-        val queryTokens = (TextNormalizer.normalize(messageText) + " " + TextNormalizer.normalize(senderName.orEmpty()))
+        val combinedQuery = listOf(messageText, senderName.orEmpty(), extraSearchHint)
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+        val queryTokens = TextNormalizer.normalize(combinedQuery)
             .split(Regex("\\s+"))
             .map { it.trim() }
             .filter { it.length >= 3 }
             .distinct()
+
+        val msgNorm = TextNormalizer.normalize(messageText)
+        val msgTokens = msgNorm.split(Regex("\\s+")).map { it.trim() }.filter { it.length >= 2 }
 
         val sb = StringBuilder()
         sb.appendLine("PLANILHAS COM AS RESPOSTAS PRINCIPAIS (use estas informações como base principal e fiel ao responder):")
@@ -1085,12 +1386,68 @@ Andrade,Rosálina,4679-6209,-
         for ((index, url) in cleanUrls.withIndex()) {
             val csvRes = fetchSpreadsheetCsvStrict(url, forceRefresh = false)
             val csvText = csvRes.getOrNull() ?: continue
-            val (headers, rows) = parseTableRows(csvText)
+            val (headers, rows, metadataLines) = parseTableRowsWithMetadata(csvText)
             if (headers.isEmpty() && rows.isEmpty()) continue
 
             loadedCount++
+            val sheetTitle = getCachedSpreadsheetName(url)?.takeIf { it.isNotBlank() } ?: "Planilha ${index + 1}"
             sb.appendLine()
-            sb.appendLine("=== Planilha ${index + 1} (${headers.joinToString(" | ")}) ===")
+            sb.appendLine("=== $sheetTitle (${headers.joinToString(" | ")}) ===")
+            metadataLines.forEach { meta -> sb.appendLine(meta) }
+
+            // Detecta se a mensagem pediu um primeiro nome que aparece repetido nesta planilha
+            val firstNameColIdx = headers.indexOfFirst {
+                val nh = TextNormalizer.normalize(it)
+                nh.contains("primeiro") || nh == "nome"
+            }
+            val lastNameColIdx = headers.indexOfFirst {
+                TextNormalizer.normalize(it).contains("sobrenome")
+            }
+
+            val duplicateAlertRows = mutableListOf<List<String>>()
+            if (firstNameColIdx >= 0 && msgTokens.isNotEmpty()) {
+                val matchedFullNames = mutableListOf<String>()
+                var matchedTokenForAlert: String? = null
+
+                for (token in msgTokens) {
+                    if (token.length < 3 || token in setOf("pin", "qual", "para", "com", "nome", "codigo", "entrar", "quero", "preciso")) continue
+                    val rowsWithFirstName = rows.filter { cells ->
+                        val fn = TextNormalizer.normalize(cells.getOrNull(firstNameColIdx).orEmpty())
+                        fn == token
+                    }
+                    if (rowsWithFirstName.size > 1) {
+                        // Verifica se o usuário já especificou o sobrenome junto na mensagem
+                        val narrowByFull = rowsWithFirstName.filter { cells ->
+                            val fn = cells.getOrNull(firstNameColIdx).orEmpty().trim()
+                            val ln = if (lastNameColIdx >= 0) cells.getOrNull(lastNameColIdx).orEmpty().trim() else ""
+                            val normLn = TextNormalizer.normalize(ln)
+                            normLn.isNotBlank() && msgNorm.contains(normLn)
+                        }
+                        if (narrowByFull.isEmpty()) {
+                            matchedTokenForAlert = rowsWithFirstName.first().getOrNull(firstNameColIdx)?.trim() ?: token
+                            duplicateAlertRows.addAll(rowsWithFirstName)
+                            rowsWithFirstName.forEach { cells ->
+                                val fn = cells.getOrNull(firstNameColIdx).orEmpty().trim()
+                                val ln = if (lastNameColIdx >= 0) cells.getOrNull(lastNameColIdx).orEmpty().trim() else ""
+                                val full = "$fn $ln".trim()
+                                if (full.isNotBlank() && !matchedFullNames.contains(full)) {
+                                    matchedFullNames.add(full)
+                                }
+                            }
+                            break
+                        }
+                    }
+                }
+
+                if (matchedFullNames.size > 1 && matchedTokenForAlert != null) {
+                    val numberedList = matchedFullNames.take(25).mapIndexed { i, n -> "${i + 1} - $n" }.joinToString("\n")
+                    sb.appendLine("⚠️ ALERTA DE NOME REPETIDO PARA \"$matchedTokenForAlert\" (NÃO ADIVINHE!):")
+                    sb.appendLine("Há ${matchedFullNames.size} pessoas com esse primeiro nome nesta planilha:")
+                    sb.appendLine(numberedList)
+                    sb.appendLine("OBRIGATÓRIO: Responda listando esses nomes completos numerados e peça para escolher o número correspondente, exatamente assim:")
+                    sb.appendLine("Encontrei mais de uma pessoa com esse nome:\n$numberedList\nDigite o número correspondente à pessoa desejada.")
+                }
+            }
 
             // Score rows by keyword relevance so even large sheets surface exact matching answers
             val scoredRows = rows.mapIndexed { rowIdx, cells ->
@@ -1100,10 +1457,10 @@ Andrade,Rosálina,4679-6209,-
                 Triple(rowIdx, hits, cells)
             }
 
-            val relevantRows = scoredRows.filter { it.second > 0 }
+            val relevantRows = (duplicateAlertRows + scoredRows.filter { it.second > 0 }
                 .sortedByDescending { it.second }
                 .take(35)
-                .map { it.third }
+                .map { it.third }).distinct()
 
             val topRows = if (relevantRows.size < 60) {
                 val remainingQuota = 60 - relevantRows.size

@@ -113,14 +113,17 @@ class AiReplyService {
     private suspend fun loadKnowledgeSpreadsheetsBlock(
         settings: AiAssistantSettings,
         messageText: String,
-        senderName: String?
+        senderName: String?,
+        recentHistory: List<MessageEntity> = emptyList()
     ): String {
         if (settings.knowledgeSpreadsheetUrls.isEmpty()) return ""
+        val extraHint = recentHistory.takeLast(4).joinToString(" ") { it.text.take(400) }
         return try {
             com.example.domain.spreadsheet.SpreadsheetLookupService.buildKnowledgeContextForAi(
                 urls = settings.knowledgeSpreadsheetUrls,
                 messageText = messageText,
-                senderName = senderName
+                senderName = senderName,
+                extraSearchHint = extraHint
             )
         } catch (e: Exception) {
             Log.w(TAG, "Falha ao carregar planilhas de conhecimento para IA: ${e.message}")
@@ -137,6 +140,7 @@ class AiReplyService {
                     "REGRA OBRIGATÓRIA DE TRATAMENTO: NUNCA chame a pessoa de \"cliente\" (nem \"prezado cliente\", \"caro cliente\", \"olá cliente\", etc.). " +
                     "Sempre chame a pessoa pelo nome real dela (primeiro nome informado nos dados do remetente). " +
                     "Se o nome da pessoa não estiver disponível, cumprimente de forma cordial sem nunca usar a palavra \"cliente\". " +
+                    "REGRA OBRIGATÓRIA PARA NOMES REPETIDOS NA PLANILHA: Se a pessoa pedir informações de alguém apenas pelo primeiro nome e houver MAIS DE UMA pessoa com esse mesmo primeiro nome na planilha, NUNCA adivinhe nem escolha uma delas, e NUNCA envie dados/PINs de várias pessoas juntas. Liste todos os nomes completos disponíveis com sobrenome numerados e peça para escolher o número, no formato: \"Encontrei mais de uma pessoa com esse nome:\\n1 - Nome Sobrenome\\n2 - Nome Sobrenome\\n...\\nDigite o número correspondente à pessoa desejada.\" " +
                     "Quando houver planilhas com as respostas principais ou regras fornecidas no contexto, use esses dados com fidelidade. " +
                     "Retorne apenas o texto da resposta pronta para envio, sem comentários meta ou aspas extras."
             )
@@ -238,7 +242,8 @@ class AiReplyService {
         val spreadsheetsBlock = loadKnowledgeSpreadsheetsBlock(
             settings = settings,
             messageText = incomingMessage.text,
-            senderName = effectiveSenderLabel
+            senderName = effectiveSenderLabel,
+            recentHistory = recentHistory
         )
 
         return buildString {
@@ -357,7 +362,8 @@ class AiReplyService {
         val spreadsheetsBlock = loadKnowledgeSpreadsheetsBlock(
             settings = settings,
             messageText = incomingMessage.text,
-            senderName = effectiveSenderLabel
+            senderName = effectiveSenderLabel,
+            recentHistory = recentHistory
         )
 
         val prompt = buildString {

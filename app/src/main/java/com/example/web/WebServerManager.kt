@@ -10,9 +10,11 @@ import com.example.domain.model.AutomationRule
 import com.example.domain.model.IncomingMessage
 import com.example.domain.model.MatchType
 import com.example.domain.spreadsheet.SpreadsheetLookupService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,14 +23,13 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.random.Random
 
 class WebServerManager(private val context: Context) {
@@ -53,7 +54,7 @@ class WebServerManager(private val context: Context) {
     val accessCode: StateFlow<String> = _accessCode.asStateFlow()
 
     private var currentPin: String = ""
-    private val authenticatedTokens = mutableSetOf<String>()
+    private val authenticatedTokens = ConcurrentHashMap.newKeySet<String>()
 
     fun getLocalIpAddress(): String {
         try {
@@ -133,52 +134,43 @@ class WebServerManager(private val context: Context) {
 
     private suspend fun handleClientSocket(socket: Socket) {
         socket.use { s ->
+            var output: OutputStream? = null
             try {
-                val reader = BufferedReader(InputStreamReader(s.getInputStream()))
-                val output = s.getOutputStream()
+                s.soTimeout = 30_000
+                val request = HttpRequestParser.parse(s.getInputStream()) ?: return
+                val out = s.getOutputStream()
+                output = out
 
-                val requestLine = reader.readLine() ?: return
-                val parts = requestLine.split(" ")
-                if (parts.size < 2) return
+                val rawAuth = request.headers["x-auth-token"]
+                    ?: request.headers["authorization"]
+                    ?: ""
+                val authToken = rawAuth.removePrefix("Bearer ").trim()
 
-                val method = parts[0].uppercase()
-                val path = parts[1]
-
-                val headers = mutableMapOf<String, String>()
-                var contentLength = 0
-                var authToken = ""
-
-                var line: String? = reader.readLine()
-                while (!line.isNullOrEmpty()) {
-                    val colonIdx = line.indexOf(':')
-                    if (colonIdx > 0) {
-                        val key = line.substring(0, colonIdx).trim().lowercase()
-                        val value = line.substring(colonIdx + 1).trim()
-                        headers[key] = value
-                        if (key == "content-length") {
-                            contentLength = value.toIntOrNull() ?: 0
-                        }
-                        if (key == "x-auth-token" || key == "authorization") {
-                            authToken = value.removePrefix("Bearer ").trim()
-                        }
-                    }
-                    line = reader.readLine()
+                s.soTimeout = 120_000
+                routeRequest(
+                    method = request.method,
+                    path = request.cleanPath,
+                    rawPath = request.rawPath,
+                    body = request.body,
+                    token = authToken,
+                    output = out
+                )
+            } catch (t: Throwable) {
+                if (t is CancellationException && t !is TimeoutCancellationException && !_isRunning.value) {
+                    throw t
                 }
-
-                val body = if (contentLength > 0) {
-                    val charArray = CharArray(contentLength)
-                    var read = 0
-                    while (read < contentLength) {
-                        val r = reader.read(charArray, read, contentLength - read)
-                        if (r == -1) break
-                        read += r
+                Log.e("WebServerManager", "Erro na requisição web: ${t.message}", t)
+                val out = output
+                if (out != null && !s.isClosed) {
+                    try {
+                        val errJson = JSONObject()
+                            .put("success", false)
+                            .put("error", t.message ?: "Erro interno no servidor")
+                            .toString()
+                        sendJsonResponse(out, 500, errJson)
+                    } catch (_: Exception) {
                     }
-                    String(charArray, 0, read)
-                } else ""
-
-                routeRequest(method, path, body, authToken, output)
-            } catch (e: Exception) {
-                Log.e("WebServerManager", "Erro na requisição web: ${e.message}")
+                }
             }
         }
     }
@@ -186,12 +178,17 @@ class WebServerManager(private val context: Context) {
     private suspend fun routeRequest(
         method: String,
         path: String,
+        rawPath: String,
         body: String,
         token: String,
         output: OutputStream
     ) {
         when {
-            (method == "GET" && (path == "/" || path == "/index.html" || path.startsWith("/?"))) -> {
+            method == "OPTIONS" -> {
+                sendOptionsResponse(output)
+            }
+
+            (method == "GET" && (path == "/" || path == "/index.html")) -> {
                 sendHtmlResponse(output, WebDashboardHtml.getHtml())
             }
 
@@ -335,7 +332,14 @@ class WebServerManager(private val context: Context) {
                     val audioLang = settingsRepository.audioTranscriptionLanguage.first()
 
                     val sheetsArray = JSONArray()
-                    ai.knowledgeSpreadsheetUrls.forEach { sheetsArray.put(it) }
+                    val sheetNamesObj = JSONObject()
+                    ai.knowledgeSpreadsheetUrls.forEach { u ->
+                        sheetsArray.put(u)
+                        val cachedName = SpreadsheetLookupService.getCachedSpreadsheetName(u)
+                        if (!cachedName.isNullOrBlank()) {
+                            sheetNamesObj.put(u, cachedName)
+                        }
+                    }
 
                     val tonesArray = JSONArray()
                     AiTone.entries.forEach { tone ->
@@ -360,6 +364,7 @@ class WebServerManager(private val context: Context) {
                         put("defaultSystemPrompt", AiAssistantSettings.DEFAULT_SYSTEM_PROMPT)
                         put("addAiSignature", ai.addAiSignature)
                         put("knowledgeSpreadsheetUrls", sheetsArray)
+                        put("spreadsheetNames", sheetNamesObj)
                         put("audioTranscriptionEnabled", audioEnabled)
                         put("audioTranscriptionLanguage", audioLang)
                     }
@@ -455,6 +460,7 @@ class WebServerManager(private val context: Context) {
                             JSONObject().apply {
                                 put("urlOrSource", st.urlOrSource)
                                 put("success", st.success)
+                                put("name", st.name ?: "")
                                 put("rowCount", st.rowCount)
                                 put("headers", headersArr)
                                 put("errorMessage", st.errorMessage ?: "")
@@ -540,6 +546,12 @@ class WebServerManager(private val context: Context) {
                             400,
                             JSONObject().put("success", false).put("error", errorResult).toString()
                         )
+                    } else if (replyResult.isBlank()) {
+                        sendJsonResponse(
+                            output,
+                            500,
+                            JSONObject().put("success", false).put("error", "O modelo de IA não retornou nenhuma resposta.").toString()
+                        )
                     } else {
                         sendJsonResponse(
                             output,
@@ -547,8 +559,16 @@ class WebServerManager(private val context: Context) {
                             JSONObject().put("success", true).put("reply", replyResult).toString()
                         )
                     }
-                } catch (e: Exception) {
-                    sendJsonResponse(output, 400, JSONObject().put("success", false).put("error", e.message ?: "Falha ao testar IA").toString())
+                } catch (t: Throwable) {
+                    if (t is CancellationException && t !is TimeoutCancellationException && !_isRunning.value) {
+                        throw t
+                    }
+                    Log.e("WebServerManager", "Erro em /api/ai/test: ${t.message}", t)
+                    sendJsonResponse(
+                        output,
+                        500,
+                        JSONObject().put("success", false).put("error", t.message ?: "Falha ao testar IA").toString()
+                    )
                 }
             }
 
@@ -939,7 +959,7 @@ class WebServerManager(private val context: Context) {
                     return
                 }
                 try {
-                    val query = if (path.contains("?")) path.substringAfter("?") else ""
+                    val query = if (rawPath.contains("?")) rawPath.substringAfter("?") else ""
                     val queryParams = parseQueryParams(query)
                     val typeFilter = queryParams["type"] ?: "INDIVIDUAL" // INDIVIDUAL, GROUP, ALL
                     val dateFilter = queryParams["dateFilter"] == "true"
@@ -1096,18 +1116,34 @@ class WebServerManager(private val context: Context) {
         output.flush()
     }
 
+    private fun sendOptionsResponse(output: OutputStream) {
+        val header = "HTTP/1.1 204 No Content\r\n" +
+                "Access-Control-Allow-Origin: *\r\n" +
+                "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n" +
+                "Access-Control-Allow-Headers: Content-Type, X-Auth-Token, Authorization\r\n" +
+                "Content-Length: 0\r\n" +
+                "Connection: close\r\n" +
+                "\r\n"
+        output.write(header.toByteArray(Charsets.UTF_8))
+        output.flush()
+    }
+
     private fun sendJsonResponse(output: OutputStream, statusCode: Int, json: String) {
         val statusText = when (statusCode) {
             200 -> "OK"
+            204 -> "No Content"
             400 -> "Bad Request"
             401 -> "Unauthorized"
             404 -> "Not Found"
+            500 -> "Internal Server Error"
             else -> "Error"
         }
         val bytes = json.toByteArray(Charsets.UTF_8)
         val header = "HTTP/1.1 $statusCode $statusText\r\n" +
                 "Content-Type: application/json; charset=UTF-8\r\n" +
                 "Access-Control-Allow-Origin: *\r\n" +
+                "Access-Control-Allow-Headers: Content-Type, X-Auth-Token, Authorization\r\n" +
+                "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n" +
                 "Content-Length: ${bytes.size}\r\n" +
                 "Connection: close\r\n" +
                 "\r\n"

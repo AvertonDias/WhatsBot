@@ -72,6 +72,20 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     val currentUser: StateFlow<com.example.domain.auth.AuthUser?> = app.authRepository.currentUser
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
+    init {
+        viewModelScope.launch {
+            settingsRepository.aiAssistantSettings.collect { settings ->
+                val urls = settings.knowledgeSpreadsheetUrls
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                if (urls.isNotEmpty() && urls.any { !_spreadsheetStatuses.value.containsKey(it) }) {
+                    verifyAiKnowledgeSpreadsheets(urls)
+                }
+            }
+        }
+    }
+
     fun setAiAutoReplyOnNoMatch(enabled: Boolean) {
         viewModelScope.launch {
             settingsRepository.setAiAutoReplyOnNoMatch(enabled)

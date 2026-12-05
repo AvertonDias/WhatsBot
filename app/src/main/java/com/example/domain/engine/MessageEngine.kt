@@ -7,6 +7,7 @@ import com.example.data.repository.RuleRepository
 import com.example.data.repository.SettingsRepository
 import com.example.domain.ai.AiReplyService
 import com.example.domain.audio.AudioTranscriptionService
+import com.example.domain.audio.WhatsAppVoiceNoteResolver
 import com.example.domain.flow.CodeFlowManager
 import com.example.domain.menu.MenuSessionManager
 import com.example.domain.model.AutomationRule
@@ -24,6 +25,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.random.Random
 
@@ -51,12 +54,87 @@ class MessageEngine(
     val menuSessionManager: MenuSessionManager = MenuSessionManager(),
     val codeFlowManager: CodeFlowManager = CodeFlowManager(),
     private val context: android.content.Context? = null,
-    private val aiReplyService: AiReplyService? = null
+    private val aiReplyService: AiReplyService? = null,
+    private val voiceNoteResolver: WhatsAppVoiceNoteResolver = WhatsAppVoiceNoteResolver()
 ) {
+
+    private data class PendingSpreadsheetChoice(
+        val rule: AutomationRule,
+        val originalMessage: IncomingMessage,
+        val candidates: List<com.example.domain.spreadsheet.SpreadsheetLookupResult>,
+        val timestamp: Long
+    )
 
     private val inactivityScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private val inactivityJobs = ConcurrentHashMap<String, Job>()
     private val lastIncomingMessages = ConcurrentHashMap<String, IncomingMessage>()
+    private val pendingSpreadsheetChoices = ConcurrentHashMap<String, PendingSpreadsheetChoice>()
+
+    private fun handlePendingSpreadsheetChoice(
+        contactIdentifier: String,
+        inputMessage: IncomingMessage
+    ): Pair<AutomationRule, Reply>? {
+        val pending = pendingSpreadsheetChoices[contactIdentifier] ?: return null
+        val now = System.currentTimeMillis()
+        if (now - pending.timestamp > 15 * 60_000L) {
+            pendingSpreadsheetChoices.remove(contactIdentifier)
+            return null
+        }
+
+        val raw = inputMessage.text.trim()
+        val lower = com.example.utils.TextNormalizer.normalize(raw).lowercase()
+        if (lower in listOf("cancelar", "cancela", "cancel", "sair", "parar", "fim", "0", "voltar")) {
+            pendingSpreadsheetChoices.remove(contactIdentifier)
+            return pending.rule to Reply(
+                text = "Consulta cancelada. Quando precisar, é só enviar uma mensagem.",
+                delayMs = 800L
+            )
+        }
+
+        val candidates = pending.candidates.take(25)
+        val choiceNumber = if (raw.length <= 12 && raw.any { it.isDigit() }) {
+            raw.filter { it.isDigit() }.toIntOrNull()
+        } else {
+            null
+        }
+
+        if (choiceNumber != null && choiceNumber in 1..candidates.size) {
+            val chosen = candidates[choiceNumber - 1]
+            pendingSpreadsheetChoices.remove(contactIdentifier)
+            return pending.rule to responseEngine.resolveForChosenCandidate(
+                rule = pending.rule,
+                originalMessage = pending.originalMessage,
+                chosenResult = chosen
+            )
+        }
+
+        // Também aceita caso a pessoa digite o nome completo com sobrenome da lista
+        if (lower.length >= 4) {
+            val exactCandidate = candidates.firstOrNull { cand ->
+                val full = com.example.utils.TextNormalizer.normalize(cand.fullName.orEmpty()).lowercase()
+                full.isNotBlank() && (full == lower || lower.contains(full))
+            }
+            if (exactCandidate != null) {
+                pendingSpreadsheetChoices.remove(contactIdentifier)
+                return pending.rule to responseEngine.resolveForChosenCandidate(
+                    rule = pending.rule,
+                    originalMessage = pending.originalMessage,
+                    chosenResult = exactCandidate
+                )
+            }
+        }
+
+        // Se digitou outro número fora da faixa, pede novamente
+        if (raw.all { it.isDigit() || it.isWhitespace() } && raw.isNotBlank()) {
+            val retryText = "⚠️ Opção inválida.\n\n" +
+                com.example.domain.spreadsheet.SpreadsheetLookupService.formatDisambiguationMessage(candidates)
+            return pending.rule to Reply(text = retryText, delayMs = 800L)
+        }
+
+        // Nova pergunta diferente: descarta a seleção anterior e segue fluxo normal
+        pendingSpreadsheetChoices.remove(contactIdentifier)
+        return null
+    }
 
     fun cancelInactivityTimer(contactIdentifier: String) {
         inactivityJobs.remove(contactIdentifier)?.cancel()
@@ -193,7 +271,7 @@ class MessageEngine(
                 return
             }
 
-            // 1.1 Audio / Voice note transcription preprocessing
+            // 1.1 Pré-processamento e transcrição real de notas de voz / áudios
             var message = rawMessage
             val isAudioEnabled = settingsRepository.isAudioTranscriptionEnabled.first()
             if (isAudioEnabled && audioTranscriptionService != null &&
@@ -202,9 +280,15 @@ class MessageEngine(
                     rawNotificationText = rawMessage.text,
                     senderName = rawMessage.senderName
                 )
-                if (transcription.isVoiceNote && !transcription.transcribedText.isNullOrBlank()) {
+                val hasSpokenTextFromNotification = transcription.isVoiceNote &&
+                    transcription.source != "AUDIO_NOTIFICATION_DETECTOR" &&
+                    !transcription.transcribedText.isNullOrBlank() &&
+                    transcription.transcribedText.trim() != rawMessage.text.trim()
+
+                if (hasSpokenTextFromNotification) {
+                    val spoken = transcription.transcribedText!!.trim()
                     message = rawMessage.copy(
-                        text = transcription.transcribedText,
+                        text = spoken,
                         isVoiceNote = true,
                         transcribedFromAudio = true,
                         originalAudioLabel = transcription.originalIndicator ?: rawMessage.text
@@ -213,8 +297,112 @@ class MessageEngine(
                         action = "AUDIO_TRANSCRIBED",
                         status = "SUCESSO",
                         messageId = rawMessage.id,
-                        details = "Áudio processado via IA: \"${transcription.transcribedText}\" (Original: \"${rawMessage.text}\")"
+                        details = "Áudio processado via notificação: \"$spoken\" (Original: \"${rawMessage.text}\")"
                     )
+                } else if (transcription.isVoiceNote || rawMessage.isVoiceNote) {
+                    // Notificação trouxe apenas rótulo (ex.: "🎤 Mensagem de voz (0:12)"):
+                    // localiza o arquivo .opus baixado pelo WhatsApp e transcreve com Gemini (máx. 25s).
+                    var failureLogged = false
+                    val realTranscription = withTimeoutOrNull(25_000L) {
+                        val hasPermission = context?.let { voiceNoteResolver.hasAllFilesPermission(it) } ?: false
+                        if (!hasPermission) {
+                            messageRepository.logAction(
+                                action = "AUDIO_TRANSCRIBED",
+                                status = "FALHA",
+                                messageId = rawMessage.id,
+                                details = "Transcrição não realizada: permissão de acesso a todos os arquivos não concedida."
+                            )
+                            failureLogged = true
+                            return@withTimeoutOrNull null
+                        }
+
+                        val voiceFile = voiceNoteResolver.findLatestVoiceNote(
+                            sinceEpochMs = rawMessage.timestamp,
+                            timeoutMs = 15_000L
+                        )
+                        if (voiceFile == null) {
+                            messageRepository.logAction(
+                                action = "AUDIO_TRANSCRIBED",
+                                status = "FALHA",
+                                messageId = rawMessage.id,
+                                details = "Arquivo .opus da mensagem de voz não encontrado no aparelho (Original: \"${rawMessage.text}\")."
+                            )
+                            failureLogged = true
+                            return@withTimeoutOrNull null
+                        }
+
+                        val audioBytes = try {
+                            withContext(Dispatchers.IO) { voiceFile.readBytes() }
+                        } catch (e: Exception) {
+                            messageRepository.logAction(
+                                action = "AUDIO_TRANSCRIBED",
+                                status = "FALHA",
+                                messageId = rawMessage.id,
+                                details = "Erro ao ler o arquivo de voz (${voiceFile.name}).",
+                                error = e.localizedMessage
+                            )
+                            failureLogged = true
+                            return@withTimeoutOrNull null
+                        }
+
+                        if (audioBytes.isEmpty()) {
+                            messageRepository.logAction(
+                                action = "AUDIO_TRANSCRIBED",
+                                status = "FALHA",
+                                messageId = rawMessage.id,
+                                details = "Arquivo de voz vazio (${voiceFile.name})."
+                            )
+                            failureLogged = true
+                            return@withTimeoutOrNull null
+                        }
+
+                        val language = runCatching { settingsRepository.audioTranscriptionLanguage.first() }
+                            .getOrDefault("Português (Brasil)")
+                        val promptContext = "Transcreva com exatidão o áudio a seguir em $language (ou no idioma falado). Retorne APENAS o texto falado transcrito, sem aspas e sem nenhuma explicação adicional."
+
+                        val geminiResult = audioTranscriptionService.transcribeAudioBytes(
+                            audioBytes = audioBytes,
+                            mimeType = "audio/ogg",
+                            promptContext = promptContext
+                        )
+
+                        if (geminiResult.success && !geminiResult.transcribedText.isNullOrBlank()) {
+                            geminiResult
+                        } else {
+                            messageRepository.logAction(
+                                action = "AUDIO_TRANSCRIBED",
+                                status = "FALHA",
+                                messageId = rawMessage.id,
+                                details = "Falha na transcrição via Gemini para ${voiceFile.name}.",
+                                error = geminiResult.errorMessage ?: "Nenhum texto retornado pelo Gemini"
+                            )
+                            failureLogged = true
+                            null
+                        }
+                    }
+
+                    val spoken = realTranscription?.transcribedText?.trim()
+                    if (!spoken.isNullOrBlank()) {
+                        message = rawMessage.copy(
+                            text = spoken,
+                            isVoiceNote = true,
+                            transcribedFromAudio = true,
+                            originalAudioLabel = rawMessage.text
+                        )
+                        messageRepository.logAction(
+                            action = "AUDIO_TRANSCRIBED",
+                            status = "SUCESSO",
+                            messageId = rawMessage.id,
+                            details = "Áudio transcrito via IA: \"$spoken\" (Original: \"${rawMessage.text}\")"
+                        )
+                    } else if (!failureLogged) {
+                        messageRepository.logAction(
+                            action = "AUDIO_TRANSCRIBED",
+                            status = "FALHA",
+                            messageId = rawMessage.id,
+                            details = "Tempo limite de 25s excedido ao localizar ou transcrever o áudio (Original: \"${rawMessage.text}\")."
+                        )
+                    }
                 }
             }
 
@@ -319,6 +507,20 @@ class MessageEngine(
                     sendDirectReply(message, finalReply, contactIdentifier, matchedFlowRule?.id ?: 9999L)
                     return
                 }
+            }
+
+            val chosenSpreadsheetReply = handlePendingSpreadsheetChoice(contactIdentifier, message)
+            if (chosenSpreadsheetReply != null) {
+                val (pendingRule, resolvedReply) = chosenSpreadsheetReply
+                messageRepository.logAction(
+                    action = "SPREADSHEET_CHOICE_SELECTED",
+                    status = "SUCESSO",
+                    messageId = message.id,
+                    ruleId = pendingRule.id,
+                    details = "Escolha numérica processada para desambiguação de planilha."
+                )
+                sendDirectReply(message, resolvedReply, contactIdentifier, pendingRule.id)
+                return
             }
 
             val activeMenu = menuSessionManager.getActiveSession(contactIdentifier)
@@ -609,36 +811,48 @@ class MessageEngine(
                 )
             } else if (isTextRuleWithAi) {
                 val baseReply = responseEngine.generateReply(rule, message)
-                val convKey = message.conversationId ?: message.senderName ?: "unknown"
-                val recentHistory = try {
-                    messageRepository.getMessagesForConversation(convKey).first().takeLast(8)
-                } catch (_: Exception) {
-                    emptyList()
-                }
-                val aiResult = aiReplyService!!.generateTriggeredReply(
-                    incomingMessage = message,
-                    matchedRule = rule,
-                    matchedPattern = matchResult.matchedPattern,
-                    resolvedBaseText = baseReply.text,
-                    settings = aiSettings,
-                    activeRules = enabledRules,
-                    recentHistory = recentHistory,
-                    isEnhanceTextMode = true
-                )
-                if (aiResult.isSuccess) {
-                    messageRepository.logAction(
-                        action = "AI_RULE_REPLY_GENERATED",
-                        status = "SUCESSO",
-                        messageId = message.id,
-                        ruleId = rule.id,
-                        details = "Resposta de texto adaptada com IA (Gemini) para a regra \"${rule.name}\"."
-                    )
-                    baseReply.copy(text = aiResult.getOrThrow())
-                } else {
+                if (baseReply.pendingDisambiguationCandidates.isNotEmpty()) {
                     baseReply
+                } else {
+                    val convKey = message.conversationId ?: message.senderName ?: "unknown"
+                    val recentHistory = try {
+                        messageRepository.getMessagesForConversation(convKey).first().takeLast(8)
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                    val aiResult = aiReplyService!!.generateTriggeredReply(
+                        incomingMessage = message,
+                        matchedRule = rule,
+                        matchedPattern = matchResult.matchedPattern,
+                        resolvedBaseText = baseReply.text,
+                        settings = aiSettings,
+                        activeRules = enabledRules,
+                        recentHistory = recentHistory,
+                        isEnhanceTextMode = true
+                    )
+                    if (aiResult.isSuccess) {
+                        messageRepository.logAction(
+                            action = "AI_RULE_REPLY_GENERATED",
+                            status = "SUCESSO",
+                            messageId = message.id,
+                            ruleId = rule.id,
+                            details = "Resposta de texto adaptada com IA (Gemini) para a regra \"${rule.name}\"."
+                        )
+                        baseReply.copy(text = aiResult.getOrThrow())
+                    } else {
+                        baseReply
+                    }
                 }
             } else {
                 responseEngine.generateReply(rule, message)
+            }
+            if (reply.pendingDisambiguationCandidates.isNotEmpty()) {
+                pendingSpreadsheetChoices[contactIdentifier] = PendingSpreadsheetChoice(
+                    rule = rule,
+                    originalMessage = message,
+                    candidates = reply.pendingDisambiguationCandidates,
+                    timestamp = System.currentTimeMillis()
+                )
             }
             messageRepository.logAction(
                 action = "REPLY_SCHEDULED",
@@ -803,6 +1017,19 @@ class MessageEngine(
                 generatedReply = finalReply,
                 wouldSend = true,
                 note = "Processado pelo fluxo de consulta de código (atraso de ${randomizedDelay}ms).",
+                isAudioTranscribed = isAudioTranscribed,
+                transcribedText = transcribedText
+            )
+        }
+
+        val chosenSpreadsheetSim = handlePendingSpreadsheetChoice(contactIdentifier, message)
+        if (chosenSpreadsheetSim != null) {
+            val (pendingRule, resolvedReply) = chosenSpreadsheetSim
+            return SimulationResult(
+                matchResult = MatchResult(matched = true, rule = pendingRule, matchedPattern = message.text),
+                generatedReply = resolvedReply,
+                wouldSend = true,
+                note = "Escolha numérica processada para \"${pendingRule.name}\".",
                 isAudioTranscribed = isAudioTranscribed,
                 transcribedText = transcribedText
             )
@@ -1064,30 +1291,42 @@ class MessageEngine(
             )
         } else if (isTextRuleWithAi) {
             val baseReply = responseEngine.generateReply(matchedRule, message)
-            val convKey = message.conversationId ?: message.senderName ?: "unknown"
-            val recentHistory = try {
-                messageRepository.getMessagesForConversation(convKey).first().takeLast(8)
-            } catch (_: Exception) {
-                emptyList()
-            }
-            val aiResult = aiReplyService!!.generateTriggeredReply(
-                incomingMessage = message,
-                matchedRule = matchedRule,
-                matchedPattern = matchResult.matchedPattern,
-                resolvedBaseText = baseReply.text,
-                settings = aiSettings,
-                activeRules = rules,
-                recentHistory = recentHistory,
-                isEnhanceTextMode = true
-            )
-            if (aiResult.isSuccess) {
-                usedAi = true
-                baseReply.copy(text = aiResult.getOrThrow())
-            } else {
+            if (baseReply.pendingDisambiguationCandidates.isNotEmpty()) {
                 baseReply
+            } else {
+                val convKey = message.conversationId ?: message.senderName ?: "unknown"
+                val recentHistory = try {
+                    messageRepository.getMessagesForConversation(convKey).first().takeLast(8)
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                val aiResult = aiReplyService!!.generateTriggeredReply(
+                    incomingMessage = message,
+                    matchedRule = matchedRule,
+                    matchedPattern = matchResult.matchedPattern,
+                    resolvedBaseText = baseReply.text,
+                    settings = aiSettings,
+                    activeRules = rules,
+                    recentHistory = recentHistory,
+                    isEnhanceTextMode = true
+                )
+                if (aiResult.isSuccess) {
+                    usedAi = true
+                    baseReply.copy(text = aiResult.getOrThrow())
+                } else {
+                    baseReply
+                }
             }
         } else {
             responseEngine.generateReply(matchedRule, message)
+        }
+        if (reply.pendingDisambiguationCandidates.isNotEmpty()) {
+            pendingSpreadsheetChoices[contactIdentifier] = PendingSpreadsheetChoice(
+                rule = matchedRule,
+                originalMessage = message,
+                candidates = reply.pendingDisambiguationCandidates,
+                timestamp = System.currentTimeMillis()
+            )
         }
         return SimulationResult(
             matchResult = matchResult,

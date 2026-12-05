@@ -11,6 +11,7 @@ import com.example.data.repository.RuleRepository
 import com.example.data.repository.SettingsRepository
 import com.example.domain.audio.AudioTranscriptionService
 import com.example.domain.audio.GeminiAudioTranscriptionService
+import com.example.domain.audio.WhatsAppVoiceNoteResolver
 import com.example.domain.engine.AntiLoopEngine
 import com.example.domain.engine.MessageEngine
 import com.example.domain.engine.ResponseEngine
@@ -66,6 +67,10 @@ class WhatsBotApp : Application() {
         GeminiAudioTranscriptionService()
     }
 
+    val voiceNoteResolver: WhatsAppVoiceNoteResolver by lazy {
+        WhatsAppVoiceNoteResolver()
+    }
+
     val aiReplyService: com.example.domain.ai.AiReplyService by lazy {
         com.example.domain.ai.AiReplyService()
     }
@@ -115,6 +120,7 @@ class WhatsBotApp : Application() {
             replyScheduler = replyScheduler,
             audioTranscriptionService = audioTranscriptionService,
             aiReplyService = aiReplyService,
+            voiceNoteResolver = voiceNoteResolver,
             context = this
         )
     }

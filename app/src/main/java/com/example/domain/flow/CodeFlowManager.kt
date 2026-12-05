@@ -404,19 +404,25 @@ class CodeFlowManager(
                         }
                         else -> {
                             // Multiple persons found (homonyms)
+                            val listedCandidates = matchedList.take(25)
                             setState(
                                 contactIdentifier,
                                 FlowState.WaitingPersonChoice(
                                     requesterMember = state.requesterMember,
-                                    matchedCandidates = matchedList
+                                    matchedCandidates = listedCandidates
                                 ),
                                 activeTemplate
                             )
-                            val optionsList = matchedList.take(8).mapIndexed { index, member ->
+                            val optionsList = listedCandidates.mapIndexed { index, member ->
                                 "${index + 1} - ${member.fullName}"
                             }.joinToString("\n")
+                            val cancelHint = if (listedCandidates.size >= 9) {
+                                "cancelar - Cancelar (encerrar o fluxo)"
+                            } else {
+                                "9 - Cancelar (encerrar o fluxo)"
+                            }
 
-                            val replyText = "Encontrei mais de uma pessoa com esse nome:\n\n$optionsList\n\nDigite o número correspondente à pessoa desejada.\n\n0 - Voltar (retornar ao menu anterior)\n9 - Cancelar (encerrar o fluxo)"
+                            val replyText = "Encontrei mais de uma pessoa com esse nome:\n\n$optionsList\n\nDigite o número correspondente à pessoa desejada.\n\n0 - Voltar (retornar ao menu anterior)\n$cancelHint"
                             return Reply(text = replyText, delayMs = calculateDelay(delayMin, delayMax))
                         }
                     }
@@ -434,17 +440,19 @@ class CodeFlowManager(
                         )
                     }
 
-                    // Cancel
-                    if (cleanInput in listOf("9", "nove", "3", "tres", "três") || isCancelCommand(cleanInput)) {
+                    val candidates = state.matchedCandidates.take(25)
+                    val choiceNumber = input.filter { it.isDigit() }.toIntOrNull()
+                    val isWordCancel = cleanInput in listOf("cancelar", "sair", "parar", "fim", "finalizar", "cancela", "cancel")
+                    val isNumericCancel = (cleanInput == "9" || cleanInput == "nove") && candidates.size < 9
+
+                    // Cancel (nunca cancelar ao digitar "3" ou um número válido da lista)
+                    if (isWordCancel || isNumericCancel) {
                         clearSession(contactIdentifier)
                         return Reply(
                             text = "Operação cancelada. Quando quiser começar novamente, basta enviar uma mensagem.",
                             delayMs = calculateDelay(delayMin, delayMax)
                         )
                     }
-
-                    val choiceNumber = input.filter { it.isDigit() }.toIntOrNull()
-                    val candidates = state.matchedCandidates.take(8)
 
                     if (choiceNumber != null && choiceNumber in 1..candidates.size) {
                         val chosenMember = candidates[choiceNumber - 1]
@@ -459,8 +467,13 @@ class CodeFlowManager(
                         val optionsList = candidates.mapIndexed { index, member ->
                             "${index + 1} - ${member.fullName}"
                         }.joinToString("\n")
+                        val cancelHint = if (candidates.size >= 9) {
+                            "cancelar - Cancelar (encerrar o fluxo)"
+                        } else {
+                            "9 - Cancelar (encerrar o fluxo)"
+                        }
                         return Reply(
-                            text = "⚠️ Opção inválida. Digite o número correspondente à pessoa desejada:\n\n$optionsList\n\n0 - Voltar (retornar ao menu anterior)\n9 - Cancelar (encerrar o fluxo)",
+                            text = "⚠️ Opção inválida. Digite o número correspondente à pessoa desejada:\n\n$optionsList\n\n0 - Voltar (retornar ao menu anterior)\n$cancelHint",
                             delayMs = calculateDelay(delayMin, delayMax)
                         )
                     }

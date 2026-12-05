@@ -58,6 +58,7 @@ import com.example.domain.ai.AiAssistantSettings
 import com.example.domain.ai.AiTone
 import com.example.domain.ai.AiUiState
 import com.example.domain.spreadsheet.KnowledgeSpreadsheetStatus
+import com.example.domain.spreadsheet.SpreadsheetLookupService
 import com.example.ui.theme.StatusGreen
 import com.example.ui.theme.StatusRed
 
@@ -343,6 +344,9 @@ fun AiAssistantSettingsCard(
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             spreadsheetUrls.forEachIndexed { index, url ->
                                 val status = spreadsheetStatuses[url]
+                                val displayName = status?.name?.takeIf { it.isNotBlank() }
+                                    ?: SpreadsheetLookupService.getCachedSpreadsheetName(url)?.takeIf { it.isNotBlank() }
+                                    ?: "Planilha ${index + 1}"
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
                                     color = MaterialTheme.colorScheme.surface,
@@ -356,8 +360,8 @@ fun AiAssistantSettingsCard(
                                         ) {
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(
-                                                    text = "Planilha ${index + 1}",
-                                                    fontSize = 11.sp,
+                                                    text = displayName,
+                                                    fontSize = 12.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     color = MaterialTheme.colorScheme.primary
                                                 )
@@ -391,7 +395,7 @@ fun AiAssistantSettingsCard(
                                             ) {
                                                 Icon(
                                                     imageVector = Icons.Default.Close,
-                                                    contentDescription = "Remover planilha ${index + 1}",
+                                                    contentDescription = "Remover $displayName",
                                                     tint = StatusRed,
                                                     modifier = Modifier.size(18.dp)
                                                 )
@@ -470,6 +474,7 @@ fun AiAssistantSettingsCard(
                                     addAiSignature,
                                     updated
                                 )
+                                onVerifySpreadsheets(updated)
                             },
                             enabled = newSpreadsheetInput.isNotBlank(),
                             modifier = Modifier

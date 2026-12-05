@@ -2899,6 +2899,7 @@ object WebDashboardHtml {
         // ==================== ASSISTENTE IA (GEMINI) ====================
         let aiSpreadsheetsCache = [];
         let aiSpreadsheetStatusesCache = {};
+        let aiSpreadsheetNamesCache = {};
         let aiDefaultPromptCache = '';
 
         function mergePendingAiSpreadsheets() {
@@ -2938,12 +2939,15 @@ object WebDashboardHtml {
                 const infoCol = document.createElement('div');
                 infoCol.style.cssText = 'flex:1; min-width:0;';
 
+                const st = aiSpreadsheetStatusesCache[url];
+                const resolvedSheetName = (st && st.name) ? st.name : (aiSpreadsheetNamesCache[url] || '');
+
                 const titleEl = document.createElement('div');
-                titleEl.style.cssText = 'font-size:11px; font-weight:800; color:var(--primary-dark);';
-                titleEl.textContent = 'Planilha ' + (idx + 1);
+                titleEl.style.cssText = 'font-size:12px; font-weight:800; color:var(--primary-dark);';
+                titleEl.textContent = resolvedSheetName || ('Planilha ' + (idx + 1));
 
                 const urlEl = document.createElement('div');
-                urlEl.style.cssText = 'font-size:12px; color:var(--text-main); word-break:break-all; margin-top:2px;';
+                urlEl.style.cssText = 'font-size:11px; color:var(--text-main); word-break:break-all; margin-top:2px;';
                 urlEl.textContent = url;
 
                 infoCol.appendChild(titleEl);
@@ -2960,7 +2964,6 @@ object WebDashboardHtml {
                 topRow.appendChild(delBtn);
                 card.appendChild(topRow);
 
-                const st = aiSpreadsheetStatusesCache[url];
                 if (st) {
                     const stEl = document.createElement('div');
                     stEl.style.cssText = 'font-size:11px; font-weight:600; margin-top:6px; color:' + (st.success ? '#15803D' : '#B91C1C') + ';';
@@ -3002,7 +3005,11 @@ object WebDashboardHtml {
                 document.getElementById('ai-audio-transcription-lang').value = data.audioTranscriptionLanguage || 'Português (Brasil)';
 
                 aiSpreadsheetsCache = Array.isArray(data.knowledgeSpreadsheetUrls) ? data.knowledgeSpreadsheetUrls.slice() : [];
+                aiSpreadsheetNamesCache = (data.spreadsheetNames && typeof data.spreadsheetNames === 'object') ? data.spreadsheetNames : {};
                 renderAiSpreadsheetsList();
+                if (aiSpreadsheetsCache.some(u => !aiSpreadsheetStatusesCache[u])) {
+                    verifyAiSpreadsheetsFromWeb(true);
+                }
             } catch (e) {
                 showToast('Erro ao carregar configurações da IA', false);
             }
@@ -3081,6 +3088,7 @@ object WebDashboardHtml {
             renderAiSpreadsheetsList();
             try {
                 await persistAiSettingsPayload(collectAiPayloadFromForm(merged), 'Planilha adicionada e salva!');
+                verifyAiSpreadsheetsFromWeb(true);
             } catch (e) {
                 showToast('Erro ao salvar planilha', false);
             }
@@ -3096,10 +3104,10 @@ object WebDashboardHtml {
             }
         }
 
-        async function verifyAiSpreadsheetsFromWeb() {
+        async function verifyAiSpreadsheetsFromWeb(silent = false) {
             const merged = mergePendingAiSpreadsheets();
             if (merged.length === 0) {
-                showToast('Adicione pelo menos uma planilha para verificar.', false);
+                if (!silent) showToast('Adicione pelo menos uma planilha para verificar.', false);
                 return;
             }
             const inputEl = document.getElementById('ai-spreadsheet-input');
@@ -3112,7 +3120,7 @@ object WebDashboardHtml {
 
             const btn = document.getElementById('ai-verify-sheets-btn');
             if (btn) btn.disabled = true;
-            showToast('Verificando planilhas...');
+            if (!silent) showToast('Verificando planilhas...');
 
             try {
                 const res = await fetch('/api/ai/spreadsheets/verify', {
@@ -3127,15 +3135,18 @@ object WebDashboardHtml {
                 if (data.success && Array.isArray(data.statuses)) {
                     data.statuses.forEach(st => {
                         aiSpreadsheetStatusesCache[st.urlOrSource] = st;
+                        if (st.name) aiSpreadsheetNamesCache[st.urlOrSource] = st.name;
                     });
                     renderAiSpreadsheetsList();
-                    const okCount = data.statuses.filter(s => s.success).length;
-                    showToast(okCount + ' de ' + data.statuses.length + ' planilha(s) verificada(s)!', okCount === data.statuses.length);
+                    if (!silent) {
+                        const okCount = data.statuses.filter(s => s.success).length;
+                        showToast(okCount + ' de ' + data.statuses.length + ' planilha(s) verificada(s)!', okCount === data.statuses.length);
+                    }
                 } else {
-                    showToast(data.error || 'Erro ao verificar planilhas', false);
+                    if (!silent) showToast(data.error || 'Erro ao verificar planilhas', false);
                 }
             } catch (e) {
-                showToast('Falha ao verificar planilhas', false);
+                if (!silent) showToast('Falha ao verificar planilhas', false);
             } finally {
                 if (btn) btn.disabled = false;
             }
@@ -3176,15 +3187,21 @@ object WebDashboardHtml {
                         draftSettings: draftSettings
                     })
                 });
-                const data = await res.json();
-                if (data.success) {
+                const rawText = await res.text();
+                let data = {};
+                try {
+                    data = rawText ? JSON.parse(rawText) : {};
+                } catch (_) {
+                    data = { success: false, error: rawText || ('Erro HTTP ' + res.status) };
+                }
+                if (res.ok && data.success) {
                     titleEl.style.color = 'var(--primary-dark)';
                     titleEl.textContent = '✨ Resposta da IA:';
                     textEl.textContent = data.reply || '';
                 } else {
                     titleEl.style.color = '#B91C1C';
                     titleEl.textContent = '⚠️ Erro ao testar IA:';
-                    textEl.textContent = data.error || 'Falha desconhecida.';
+                    textEl.textContent = data.error || ('Falha desconhecida (HTTP ' + res.status + ').');
                 }
             } catch (e) {
                 titleEl.style.color = '#B91C1C';

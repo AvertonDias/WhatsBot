@@ -19,7 +19,7 @@ class AutoReplyWebViewModel(application: Application) : AndroidViewModel(applica
         if (isRunning.value) {
             webServer.stopServer()
         } else {
-            webServer.startServer(port = 9999, scope = viewModelScope)
+            webServer.startServer(port = 9999, scope = app.applicationScope)
         }
     }
 }
